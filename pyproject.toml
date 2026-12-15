@@ -1,0 +1,10 @@
+[project]
+name = "bidscout"
+version = "0.1.0"
+description = "轻量级全自动接单监控与 AI 辅助投标雷达"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+# 确保直接运行 pytest 时能自动找到项目根目录下的 src 包
+pythonpath = ["."]
+testpaths = ["tests"]

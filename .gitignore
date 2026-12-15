@@ -1,0 +1,27 @@
+# 环境变量与真实配置（禁止提交密钥与个人简历）
+.env
+.env.*
+!.env.example
+config/config.yaml
+config/profile.md
+
+# 运行时数据与日志
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Python 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# IDE 与系统临时文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

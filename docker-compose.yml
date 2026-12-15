@@ -1,0 +1,14 @@
+services:
+  bidscout:
+    build: .
+    container_name: bidscout
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      # 挂载配置与个人简历画像，修改规则无需重新构建镜像
+      - ./config:/app/config:ro
+      # 持久化 SQLite 数据库与日志文件
+      - ./data:/app/data
+    environment:
+      - TZ=Asia/Shanghai

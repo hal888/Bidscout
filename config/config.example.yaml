@@ -1,0 +1,107 @@
+# ============================================================
+# 轻量接单雷达业务配置示例
+# 使用方式：复制本文件为 config/config.yaml 并按需微调
+# ============================================================
+
+# 定时调度间隔配置
+scheduler:
+  freelancer_interval_minutes: 2   # Freelancer 官方 API 轮询间隔（分钟）
+  email_interval_minutes: 1        # 邮箱 IMAP 轮询间隔（分钟）
+
+# 数据源配置
+sources:
+  # Freelancer.com 官方 REST API
+  freelancer:
+    enabled: true
+    limit_per_query: 15            # 每次查询拉取的最新项目数量
+    queries:
+      - "MySQL optimization"
+      - "SQL query"
+      - "Elasticsearch"
+      - "Spring Boot"
+      - "Java backend"
+      - "Python ETL"
+      - "Apache Superset"
+      - "RAG chatbot"
+      - "OpenAI API"
+      - "full stack"
+
+  # 邮箱 IMAP 监听（接收 Upwork Saved Search 等即时邮件提醒）
+  email_imap:
+    enabled: true
+    mailbox: "INBOX"
+    mark_as_read: false            # 处理后是否标记为已读（false 表示不改变原邮箱未读状态）
+    lookback_days: 1               # 仅检查最近 N 天的未读邮件
+    sender_whitelist:
+      - "upwork.com"
+      - "freelancer.com"
+      - "eleduck.com"
+
+# L1 本地硬规则过滤（在调用大模型前先过滤，节省 API 成本）
+filters:
+  # 关键词白名单（留空则不过滤；非空时标题/正文/技能至少命中一个）
+  include_keywords:
+    - "java"
+    - "spring"
+    - "python"
+    - "mysql"
+    - "postgresql"
+    - "sql"
+    - "elasticsearch"
+    - "redis"
+    - "react"
+    - "vue"
+    - "node"
+    - "typescript"
+    - "javascript"
+    - "superset"
+    - "clickhouse"
+    - "etl"
+    - "data"
+    - "bi"
+    - "dashboard"
+    - "api"
+    - "automation"
+    - "rag"
+    - "llm"
+    - "openai"
+    - "ai"
+    - "aws"
+    - "spark"
+    - "flink"
+
+  # 排除词黑名单（命中任意一项即直接过滤）
+  exclude_keywords:
+    - "logo design"
+    - "video editing"
+    - "graphic design"
+    - "photoshop"
+    - "wordpress theme"
+    - "unpaid"
+    - "commission only"
+    - "academic writing"
+
+  min_fixed_budget: 50             # 固定价项目最低预算（USD）
+  min_hourly_budget: 20            # 时薪项目最低预算（USD/hr）
+  max_bid_count: 15                # 最大允许已投标人数（避开严重内卷单）
+  require_payment_verified: false  # 是否强制要求雇主已验证付款方式（建议初期 false 或按平台开启）
+
+# L2 AI 语义打分与定制提案生成配置
+ai:
+  enabled: true                    # 是否启用 AI 精筛与提案草稿生成
+  min_push_score: 75               # 触发即时推送的最低匹配分（0-100）
+  max_proposal_chars: 900          # 英文提案最大字符数（自动避免超限）
+  temperature: 0.3                 # 较低温度保证评分稳定、提案克制专业
+  profile_path: "config/profile.md"
+
+# 多渠道推送配置
+notifiers:
+  wecom_enabled: true              # 企业微信群机器人
+  dingtalk_enabled: false          # 钉钉群机器人
+  telegram_enabled: false          # Telegram Bot
+  quiet_hours: ""                  # 夜间静默免打扰时段，如 "02:00-07:30"，留空表示全天推送
+
+# 存储与日志配置
+storage:
+  db_path: "data/bidscout.db"
+  log_dir: "data/logs"

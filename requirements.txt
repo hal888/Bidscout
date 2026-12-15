@@ -1,0 +1,22 @@
+# HTTP 客户端（用于调用 Freelancer API 与各类 Webhook）
+httpx>=0.27.0
+
+# 配置解析与强类型数据校验
+pydantic>=2.7.0
+PyYAML>=6.0.1
+python-dotenv>=1.0.1
+
+# 大模型统一客户端（兼容 DeepSeek / OpenAI / Gemini / 通义千问等 OpenAI 兼容接口）
+openai>=1.35.0
+
+# 定时任务调度
+APScheduler>=3.10.4
+
+# 邮件 HTML 正文解析
+beautifulsoup4>=4.12.3
+
+# 日志管理
+loguru>=0.7.2
+
+# 单元测试
+pytest>=8.2.0
