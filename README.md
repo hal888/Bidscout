@@ -4,6 +4,7 @@
 
 - **需求文档**：[docs/PRD.md](docs/PRD.md)
 - **技术实现文档**：[docs/TECHNICAL_DESIGN.md](docs/TECHNICAL_DESIGN.md)
+- **运维手册**：[docs/OPERATIONS.md](docs/OPERATIONS.md)
 
 ## 核心特性
 1. **100% 合规数据源**：
@@ -12,7 +13,7 @@
 2. **双层漏斗过滤**：
    - **L1 本地硬规则**：SQLite 全局去重 + 白名单/黑名单关键词 + 预算门槛 + 投标数上限；
    - **L2 大模型精筛**：基于 `config/profile.md` 个人简历画像打分（0–100 分），只推高分项目，并自动生成**中文摘要 + 风险提示 + 无 `<`/`>` 敏感字符的定制英文提案草稿**。
-3. **多渠道秒级推送**：原生支持 **企业微信群机器人**、**钉钉群机器人（支持加签）**、**Telegram Bot**，支持夜间免打扰时段。
+3. **多渠道秒级推送**：原生支持 **企业微信群机器人**、**钉钉群机器人（支持加签）**、**飞书群机器人（支持交互卡片与签名校验）**、**Telegram Bot**，支持夜间免打扰时段。
 
 ---
 
@@ -29,7 +30,7 @@ pip install -r requirements.txt
 
 ### 2. 复制并填写配置
 ```bash
-# 复制环境变量文件，填入大模型 API Key、Freelancer Token、邮箱 IMAP、企业微信/钉钉/Telegram 推送地址
+# 复制环境变量文件，填入大模型 API Key、Freelancer Token、邮箱 IMAP、企业微信/钉钉/飞书/Telegram 推送地址
 copy .env.example .env
 
 # 复制业务规则配置文件，按需调整关键词、预算门槛和推送开关
@@ -52,6 +53,13 @@ copy config\profile.example.md config\profile.md
 - **单次运行测试**：
   ```bash
   python -m src.main --once
+  ```
+- **统计并持久化已采集项目的高频技能关键字排行（按平台分组保存 Top 50 到 `skill_stats` 表）**：
+  ```bash
+  # 按平台分组查看并保存各平台 Top 50 高频技能
+  python -m src.main --stats-skills
+  # 按指定平台或状态筛选（如仅看 freelancer 平台进入 AI 精筛的前 20 个技能）
+  python -m src.main --stats-skills --platform freelancer --status filtered_ai --top 20
   ```
 
 ---

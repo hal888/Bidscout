@@ -165,6 +165,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     budget_text       TEXT,                         -- 展示用预算字符串
     bid_count         INTEGER,                      -- 捕获时的投标数
     payment_verified  INTEGER,                      -- 1=已验证, 0=未验证, NULL=未知
+    skills            TEXT,                         -- 官方技能标签 JSON 数组字符串（支持旧库自动迁移）
     status            TEXT NOT NULL,                -- 状态: filtered_l1 | filtered_ai | notified | notify_failed | ai_failed
     reject_reason     TEXT,                         -- 未推送原因（如命中黑名单/分数不足）
     match_score       INTEGER,                      -- AI 匹配分 (0-100)
@@ -191,7 +192,7 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status_score ON jobs(status, match_score);
 - **核心查询参数**：
   - `query` 或 `jobs[]`：按配置的技能 ID / 关键词拉取；
   - `full_description=true`、`job_details=true`、`user_details=true`、`user_status=true`：一次性拿到完整描述、技能标签、当前投标数（`bid_stats.bid_count`）及雇主付款验证状态（`payment_verified`）；
-  - `sort_field=time_submitted`、`reverse_sort=false`、`limit=20`：确保只拉取最新发布的项目。
+  - `sort_field=submitdate`、`limit=30~50`（不传 `reverse_sort`）：按发布时间降序拉取最新项目。
 - **限流保护**：默认每 2 分钟轮询一次，对 HTTP 429/5xx 采用指数退避重试，绝不触发 API 封禁。
 
 ### 5.2 邮箱 IMAP 监听与解析器（`src/sources/email_imap.py`）
@@ -220,6 +221,7 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status_score ON jobs(status, match_score);
 - 所有推送器继承 `BaseNotifier`，统一实现 `send(job: JobItem, analysis: AIAnalysisResult) -> bool`：
   - **企业微信（WeCom）**：调用群机器人 Webhook 发送 Markdown 消息（注意单条长度限制 4096 字节，超长自动安全截断）；
   - **钉钉（DingTalk）**：支持配置 `secret` 自动计算 HMAC-SHA256 签名，发送 Markdown 消息；
+  - **飞书（Feishu / Lark）**：支持配置 `secret` 自动计算 HMAC-SHA256 签名，发送交互式卡片（`interactive`）消息，内置一键直达项目按钮；
   - **Telegram Bot**：调用 `sendMessage` 接口，支持 `parse_mode=HTML`（做好文本转义）及 `InlineKeyboardMarkup` 一键直达按钮。
 - **静默免打扰支持**：若当前时间处于配置的 `quiet_hours`（例如 `02:00-07:30`），跳过即时弹窗并记录状态，避免深夜打扰（或按配置全天推送）。
 

@@ -49,6 +49,26 @@ class TelegramNotifier(BaseNotifier):
             },
         }
 
+        return self._post_message(payload)
+
+    def send_text(self, title: str, markdown_content: str) -> bool:
+        """发送通用每日总结或系统通知至 Telegram（安全转义为纯文本 HTML）。"""
+        if not (self.bot_token and self.chat_id):
+            logger.warning("[Telegram] 未配置 TELEGRAM_BOT_TOKEN 或 TELEGRAM_CHAT_ID，跳过推送")
+            return False
+
+        text = f"<b>{html.escape(title)}</b>\n\n{html.escape(markdown_content)}"[:4000]
+        payload = {
+            "chat_id": self.chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        return self._post_message(payload)
+
+    def _post_message(self, payload: dict) -> bool:
+        """统一执行 Telegram sendMessage HTTP POST 请求。"""
+        api_url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
         try:
             with httpx.Client(timeout=15.0) as client:
                 resp = client.post(api_url, json=payload)
@@ -67,10 +87,12 @@ class TelegramNotifier(BaseNotifier):
         """构建经过严格 HTML 转义的 Telegram 消息正文（限制 4000 字符以内）。"""
         score_tag = f"[{analysis.match_score}分]" if analysis else "[规则命中]"
         bid_text = f"{job.bid_count} 人" if job.bid_count is not None else "未知"
+        country_text = (job.client_country or "").strip() or "未知"
 
         parts = [
             f"<b>🎯 {html.escape(score_tag)} 新单推荐 | {html.escape(job.platform)}</b>",
             f"<b>标题</b>：{html.escape(job.title)}",
+            f"<b>发布时间</b>：{html.escape(job.format_published_at_utc8())} | <b>客户地区</b>：{html.escape(country_text)}",
             f"<b>预算</b>：{html.escape(job.format_budget())} | <b>已投标</b>：{html.escape(bid_text)}",
         ]
 

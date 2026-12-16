@@ -33,11 +33,16 @@ class WeComNotifier(BaseNotifier):
 
     def send(self, job: JobItem, analysis: AIAnalysisResult | None) -> bool:
         """以 Markdown 卡片格式推送至企业微信群。"""
+        return self.send_text("新单推荐", format_markdown_message(job, analysis))
+
+    def send_text(self, title: str, markdown_content: str) -> bool:
+        """以 Markdown 格式发送通用汇总或通知消息至企业微信群。"""
         if not self.webhook_url:
             logger.warning("[WeCom] 未配置 WECOM_WEBHOOK_URL，跳过推送")
             return False
 
-        content = self._truncate_utf8(format_markdown_message(job, analysis), self.MAX_BYTES)
+        full_text = f"### {title}\n{markdown_content}" if not markdown_content.startswith("###") else markdown_content
+        content = self._truncate_utf8(full_text, self.MAX_BYTES)
         payload = {
             "msgtype": "markdown",
             "markdown": {"content": content},

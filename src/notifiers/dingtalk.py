@@ -38,17 +38,24 @@ class DingTalkNotifier(BaseNotifier):
 
     def send(self, job: JobItem, analysis: AIAnalysisResult | None) -> bool:
         """以 Markdown 格式发送项目通知至钉钉群。"""
+        score_text = f"[{analysis.match_score}分]" if analysis else "[新单]"
+        return self.send_text(
+            f"{score_text} {job.title[:60]}",
+            format_markdown_message(job, analysis),
+        )
+
+    def send_text(self, title: str, markdown_content: str) -> bool:
+        """以 Markdown 格式发送通用汇总或通知消息至钉钉群。"""
         if not self.webhook_url:
             logger.warning("[DingTalk] 未配置 DINGTALK_WEBHOOK_URL，跳过推送")
             return False
 
         target_url = self._build_signed_url()
-        score_text = f"[{analysis.match_score}分]" if analysis else "[新单]"
         payload = {
             "msgtype": "markdown",
             "markdown": {
-                "title": f"{score_text} {job.title[:60]}",
-                "text": format_markdown_message(job, analysis),
+                "title": title[:60],
+                "text": markdown_content,
             },
         }
 

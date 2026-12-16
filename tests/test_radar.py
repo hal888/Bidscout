@@ -8,16 +8,29 @@
 4. SQLite 持久化去重与 RadarPipeline 端到端 Mock 流转。
 """
 
-from datetime import datetime
+import base64
+import hashlib
+import hmac
+import sqlite3
+from datetime import date, datetime, timezone
+from pathlib import Path
 from typing import Optional
 
-from src.ai.analyzer import sanitize_proposal_text
-from src.config import AppConfig, FilterConfig
+from src.ai.analyzer import AIJobAnalyzer, lint_proposal_text, sanitize_proposal_text
+from src.config import AIConfig, AppConfig, FilterConfig, FreelancerSourceConfig, SecretsConfig
 from src.filters.rule_filter import RuleFilter
+from src.main import build_notifiers, parse_daily_summary_time, run_daily_summary
 from src.models import AIAnalysisResult, JobItem
-from src.notifiers.base import BaseNotifier
+from src.notifiers.base import (
+    BaseNotifier,
+    format_daily_summary_markdown,
+    format_markdown_message,
+)
+from src.notifiers.feishu import FeishuNotifier
+from src.notifiers.telegram import TelegramNotifier
 from src.pipeline import RadarPipeline
 from src.sources.email_parsers.upwork import parse_upwork_email
+from src.sources.freelancer_api import FreelancerApiSource
 from src.storage import JobStorage
 
 
@@ -44,6 +57,7 @@ class _MockNotifier(BaseNotifier):
 
     def __init__(self) -> None:
         self.sent_jobs: list[tuple[JobItem, Optional[AIAnalysisResult]]] = []
+        self.sent_texts: list[tuple[str, str]] = []
 
     @property
     def name(self) -> str:
@@ -51,6 +65,10 @@ class _MockNotifier(BaseNotifier):
 
     def send(self, job: JobItem, analysis: Optional[AIAnalysisResult]) -> bool:
         self.sent_jobs.append((job, analysis))
+        return True
+
+    def send_text(self, title: str, markdown_content: str) -> bool:
+        self.sent_texts.append((title, markdown_content))
         return True
 
 
@@ -127,20 +145,55 @@ def test_parse_upwork_email() -> None:
 
 
 def test_sanitize_proposal_text() -> None:
-    """验证英文提案清洗函数能彻底移除 < > 字符并按长度安全截断。"""
-    raw = "Response time <100ms, latency < 10 minutes, scale >5M users, ODS->DWD->ADS."
-    cleaned = sanitize_proposal_text(raw, max_chars=200)
+    """验证英文提案清洗函数能彻底移除 < >、破折号与模板废话，并按长度安全截断。"""
+    raw = (
+        "Dear Hiring Manager, I hope this finds you well. "
+        "Response time <100ms — latency < 10 minutes, scale >5M users, 3–5 days, ODS->DWD->ADS."
+    )
+    cleaned = sanitize_proposal_text(raw, max_chars=260)
     assert "<" not in cleaned
     assert ">" not in cleaned
+    assert "—" not in cleaned
+    assert "–" not in cleaned
+    assert "dear hiring manager" not in cleaned.lower()
+    assert "hope this finds you well" not in cleaned.lower()
     assert "under 100ms" in cleaned
     assert "under 10 minutes" in cleaned
     assert "over 5M" in cleaned
+    assert "3-5 days" in cleaned
     assert "to" in cleaned
 
     long_text = " ".join(["word"] * 300)
     shortened = sanitize_proposal_text(long_text, max_chars=120)
     assert len(shortened) <= 120
     assert shortened.endswith("...")
+
+
+def test_proposal_lint_and_five_move_prompt() -> None:
+    """验证去 AI 味静态 Lint 校验与五步法 System Prompt 规范。"""
+    bad_text = (
+        "I am writing to apply for your cutting-edge project — let's delve into synergy. "
+        "Reach me at dev@example.com or WhatsApp."
+    )
+    issues = lint_proposal_text(bad_text)
+    assert any("破折号" in i for i in issues)
+    assert any("delve" in i for i in issues)
+    assert any("站外联系方式" in i for i in issues)
+
+    clean_text = (
+        "Hi, your slow checkout queries can be fixed by adding composite indexes and query caching. "
+        "I previously cut MySQL latency under 100ms for a high-traffic SaaS platform. "
+        "Plan: 1) Audit slow query logs; 2) Optimize indexes; 3) Benchmark load. "
+        "Which MySQL version are you running?"
+    )
+    assert lint_proposal_text(clean_text) == []
+
+    # 验证 System Prompt 已融入五步法与去 AI 味硬禁令
+    analyzer = AIJobAnalyzer(AIConfig(profile_path="nonexistent.md"), SecretsConfig())
+    prompt = analyzer._build_system_prompt()
+    assert "五步法" in prompt
+    assert "Action Plan" in prompt
+    assert "delve" in prompt
 
 
 def test_pipeline_end_to_end_and_dedup() -> None:
@@ -188,5 +241,388 @@ def test_pipeline_end_to_end_and_dedup() -> None:
     config.notifiers.quiet_hours = "23:00-07:30"
     assert high_score_pipeline._is_quiet_time(datetime(2026, 12, 15, 2, 15)) is True
     assert high_score_pipeline._is_quiet_time(datetime(2026, 12, 15, 14, 0)) is False
+
+    storage.close()
+
+
+def test_feishu_notifier_payload_sign_and_builder() -> None:
+    """验证飞书群机器人卡片结构、官方 HMAC-SHA256 签名算法以及主入口渠道组装。"""
+    secret = "feishu-test-secret"
+    notifier = FeishuNotifier(
+        webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/test-hook",
+        secret=secret,
+    )
+    assert notifier.name == "feishu"
+
+    # 1. 验证飞书官方签名算法：key = "{timestamp}\n{secret}", msg = b""
+    ts = "1700000000"
+    expected_sign = base64.b64encode(
+        hmac.new(f"{ts}\n{secret}".encode("utf-8"), digestmod=hashlib.sha256).digest()
+    ).decode("utf-8")
+    assert notifier._build_sign(ts) == expected_sign
+
+    job = JobItem(
+        platform="freelancer",
+        external_id="feishu-001",
+        title="Build FastAPI backend for analytics",
+        description="Need a senior Python engineer to build REST APIs.",
+        url="https://www.freelancer.com/projects/feishu-001",
+        budget_type="fixed",
+        budget_min=300,
+        budget_max=600,
+        bid_count=3,
+        payment_verified=True,
+    )
+    analysis = AIAnalysisResult(
+        match_score=88,
+        is_recommended=True,
+        matched_skills=["Python", "FastAPI"],
+        summary_zh="客户需要开发数据分析后端 REST API。",
+        risk_flags=["工期较紧"],
+        proposal_en="Hello, I can build your FastAPI analytics backend cleanly.",
+        proposal_zh="您好，我可以高质量交付您的 FastAPI 后端服务。",
+    )
+
+    # 2. 验证带 AI 分析的高分交互卡片结构与签名注入
+    payload = notifier._build_payload(job, analysis)
+    assert payload["msg_type"] == "interactive"
+    assert payload["card"]["header"]["template"] == "green"
+    assert "[88分]" in payload["card"]["header"]["title"]["content"]
+    assert "timestamp" in payload and "sign" in payload
+    # 最后一个元素应为直达项目按钮
+    assert payload["card"]["elements"][-1]["tag"] == "action"
+    assert payload["card"]["elements"][-1]["actions"][0]["url"] == job.url
+
+    # 3. 验证无 AI 分析时的降级卡片（蓝色主题）与无密钥不注入签名
+    plain_notifier = FeishuNotifier(
+        webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/test-hook",
+        secret="",
+    )
+    fallback_payload = plain_notifier._build_payload(job, None)
+    assert fallback_payload["card"]["header"]["template"] == "blue"
+    assert "timestamp" not in fallback_payload
+    assert "sign" not in fallback_payload
+
+    # 4. 验证主入口 build_notifiers 正确组装飞书通知器
+    cfg = AppConfig()
+    cfg.notifiers.wecom_enabled = False
+    cfg.notifiers.feishu_enabled = True
+    cfg.secrets.feishu_webhook_url = "https://open.feishu.cn/open-apis/bot/v2/hook/test-hook"
+    cfg.secrets.feishu_secret = secret
+    built = build_notifiers(cfg)
+    assert len(built) == 1
+    assert isinstance(built[0], FeishuNotifier)
+
+
+def test_storage_skills_persistence_migration_and_stats(tmp_path: Path) -> None:
+    """验证 SQLite 技能标签落库、旧版本数据库自动迁移及高频技能排行统计。"""
+    db_file = tmp_path / "legacy_bidscout.db"
+
+    # 1. 模拟旧版本数据库表结构（不包含 skills 字段），验证平滑迁移能力
+    legacy_conn = sqlite3.connect(db_file)
+    with legacy_conn:
+        legacy_conn.execute(
+            """
+            CREATE TABLE jobs (
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                platform          TEXT NOT NULL,
+                external_id       TEXT NOT NULL,
+                title             TEXT NOT NULL,
+                url               TEXT NOT NULL,
+                budget_text       TEXT,
+                bid_count         INTEGER,
+                payment_verified  INTEGER,
+                status            TEXT NOT NULL,
+                reject_reason     TEXT,
+                match_score       INTEGER,
+                summary_zh        TEXT,
+                risk_flags        TEXT,
+                proposal_en       TEXT,
+                proposal_zh       TEXT,
+                created_at        TEXT NOT NULL,
+                notified_at       TEXT,
+                UNIQUE(platform, external_id)
+            )
+            """
+        )
+        legacy_conn.execute(
+            """
+            INSERT INTO jobs (platform, external_id, title, url, status, created_at)
+            VALUES ('freelancer', 'legacy-1', 'Legacy job without skills', 'https://example.com/1', 'dry_run', '2026-12-15T00:00:00Z')
+            """
+        )
+    legacy_conn.close()
+
+    # 2. 用 JobStorage 打开旧库，应自动执行 ALTER TABLE 补充 skills 列并保留旧记录
+    storage = JobStorage(str(db_file))
+    assert storage.exists("freelancer", "legacy-1") is True
+
+    # 3. 写入带官方技能标签的新项目（含大小写混合与单项目内重复标签）
+    job1 = JobItem(
+        platform="freelancer",
+        external_id="skill-1",
+        title="Python & MySQL Backend",
+        description="Build API",
+        url="https://example.com/s1",
+        skills=["Python", "python", "MySQL", "FastAPI"],
+    )
+    job2 = JobItem(
+        platform="freelancer",
+        external_id="skill-2",
+        title="Data Pipeline",
+        description="ETL work",
+        url="https://example.com/s2",
+        skills=["Python", "SQL", "Docker"],
+    )
+    job3 = JobItem(
+        platform="upwork_email",
+        external_id="skill-3",
+        title="Frontend Fix",
+        description="React bug",
+        url="https://example.com/s3",
+        skills=["React", "TypeScript"],
+    )
+    storage.save_job(job1, status="notified", notified=True)
+    storage.save_job(job2, status="notified", notified=True)
+    storage.save_job(job3, status="filtered_l1", reject_reason="测试过滤")
+
+    # 4. 验证全部状态统计（含 1 条无 skills 的历史记录 + 3 条新记录，且按 platform 分组）
+    all_report = storage.get_skill_stats(limit=10)
+    assert all_report["total_jobs"] == 4
+    assert all_report["jobs_with_skills"] == 3
+    # Python 跨两条记录出现 2 次，应排第 1（同项目重复 python 不重复计数）
+    assert all_report["top_skills"][0] == ("Python", 2)
+    assert set(all_report["by_platform"].keys()) == {"freelancer", "upwork_email"}
+    assert all_report["by_platform"]["freelancer"]["jobs_with_skills"] == 2
+    assert all_report["by_platform"]["upwork_email"]["jobs_with_skills"] == 1
+    assert ("React", 1) in all_report["by_platform"]["upwork_email"]["top_skills"]
+
+    # 5. 验证按 platform 精准过滤统计
+    upwork_report = storage.get_skill_stats(limit=10, platform="upwork_email")
+    assert upwork_report["total_jobs"] == 1
+    assert list(upwork_report["by_platform"].keys()) == ["upwork_email"]
+    upwork_skills = [name for name, _ in upwork_report["top_skills"]]
+    assert "React" in upwork_skills
+    assert "Python" not in upwork_skills
+
+    # 6. 验证按 status 过滤统计
+    notified_report = storage.get_skill_stats(limit=10, status="notified")
+    assert notified_report["total_jobs"] == 2
+    assert notified_report["jobs_with_skills"] == 2
+    skill_names = [name for name, _ in notified_report["top_skills"]]
+    assert "Python" in skill_names
+    assert "React" not in skill_names
+
+    # 7. 验证 refresh_top_skills(limit=50) 将分平台 Top 技能持久化到 skill_stats 表
+    saved_counts = storage.refresh_top_skills(limit=50)
+    assert saved_counts["freelancer"] == 5
+    assert saved_counts["upwork_email"] == 2
+    saved_freelancer = storage.get_saved_top_skills(platform="freelancer")
+    assert saved_freelancer[0]["rank"] == 1
+    assert saved_freelancer[0]["skill_name"] == "Python"
+    assert saved_freelancer[0]["job_count"] == 2
+    assert saved_freelancer[0]["ratio"] == 100.0
+
+    # 验证超过 50 个技能时严格截断只保留 Top 50
+    many_skills = [f"Skill_{i:02d}" for i in range(60)]
+    storage.save_job(
+        JobItem(
+            platform="freelancer",
+            external_id="skill-many",
+            title="Many skills project",
+            description="Test top 50 cap",
+            url="https://example.com/many",
+            skills=many_skills,
+        ),
+        status="dry_run",
+    )
+    capped_counts = storage.refresh_top_skills(limit=50, platform="freelancer")
+    assert capped_counts["freelancer"] == 50
+    assert len(storage.get_saved_top_skills(platform="freelancer")) == 50
+
+    storage.close()
+
+
+def test_freelancer_api_skill_ids_query_params() -> None:
+    """验证 FreelancerApiSource 正确将 skill_ids 编码为多值 jobs[] 参数。"""
+    cfg = FreelancerSourceConfig(
+        enabled=True,
+        limit_per_query=50,
+        skill_ids=[3380, 7, 13],
+        queries=[],
+    )
+    source = FreelancerApiSource(cfg, oauth_token="dummy-token")
+
+    # 1. 不带 query 时，仅包含 jobs[] 技能 ID 且不包含 query 与 reverse_sort 参数
+    params_no_query = source._build_query_params("")
+    job_params = [val for key, val in params_no_query if key == "jobs[]"]
+    assert job_params == [3380, 7, 13]
+    assert all(key != "query" for key, _ in params_no_query)
+    assert all(key != "reverse_sort" for key, _ in params_no_query)
+    assert ("sort_field", "submitdate") in params_no_query
+
+    # 2. 同时带 query 时，jobs[] 与 query 均可正确叠加
+    params_with_query = source._build_query_params("FastAPI")
+    assert ("query", "FastAPI") in params_with_query
+    assert ("jobs[]", 13) in params_with_query
+
+
+def test_budget_usd_conversion_and_utc8_publish_time() -> None:
+    """验证非美元预算自动折算美元价格、发布时间转 UTC+8，以及各推送渠道展示效果。"""
+    # 1. 验证 INR 使用平台实时汇率换算 USD，以及 UTC -> UTC+8 时间转换
+    inr_job = JobItem(
+        platform="freelancer",
+        external_id="fx-001",
+        title="Build Python Data Pipeline",
+        description="ETL project",
+        url="https://www.freelancer.com/projects/fx-001",
+        budget_type="fixed",
+        budget_min=12500,
+        budget_max=37500,
+        currency="INR",
+        exchange_rate=0.012,
+        client_country="United States",
+        published_at=datetime(2026, 12, 16, 2, 6, 50, tzinfo=timezone.utc),
+    )
+    assert inr_job.format_published_at_utc8() == "2026-12-16 10:06 (UTC+8)"
+    assert inr_job.format_budget() == "INR 12500 - 37500 (≈ USD 150 - 450)"
+
+    # 2. 验证 EUR 时薪在未提供实时汇率时自动回退内置参考汇率
+    eur_job = JobItem(
+        platform="freelancer",
+        external_id="fx-002",
+        title="Senior Java Consultant",
+        description="Hourly tuning",
+        url="https://www.freelancer.com/projects/fx-002",
+        budget_type="hourly",
+        budget_min=50,
+        budget_max=80,
+        currency="EUR",
+    )
+    assert eur_job.format_published_at_utc8() == "未知"
+    assert "EUR 50 - 80/hr (≈ USD " in eur_job.format_budget()
+    assert eur_job.format_budget().endswith("/hr)")
+
+    # 3. 验证 USD 原币种不重复追加换算说明
+    usd_job = inr_job.model_copy(
+        update={"currency": "USD", "budget_min": 200, "budget_max": 500, "exchange_rate": 1.0}
+    )
+    assert usd_job.format_budget() == "USD 200 - 500"
+
+    # 4. 验证飞书、Markdown（企微/钉钉）与 Telegram 推送内容均包含 UTC+8 发布时间、客户地区与美元换算价
+    feishu_payload = FeishuNotifier("https://open.feishu.cn/open-apis/bot/v2/hook/test")._build_payload(
+        inr_job, None
+    )
+    feishu_meta = feishu_payload["card"]["elements"][0]["text"]["content"]
+    assert "2026-12-16 10:06 (UTC+8)" in feishu_meta
+    assert "United States" in feishu_meta
+    assert "≈ USD 150 - 450" in feishu_meta
+
+    md_text = format_markdown_message(inr_job, None)
+    assert "2026-12-16 10:06 (UTC+8)" in md_text
+    assert "United States" in md_text
+    assert "≈ USD 150 - 450" in md_text
+
+    tg_html = TelegramNotifier._format_html_message(inr_job, None)
+    assert "2026-12-16 10:06 (UTC+8)" in tg_html
+    assert "United States" in tg_html
+    assert "≈ USD 150 - 450" in tg_html
+
+
+def test_daily_summary_stats_rendering_and_schedule_time() -> None:
+    """验证每日采集总结的东八区自然日统计、Markdown 渲染、推送调用与时间解析。"""
+    assert parse_daily_summary_time("07:00") == (7, 0)
+    assert parse_daily_summary_time("08:30") == (8, 30)
+    assert parse_daily_summary_time("invalid") == (7, 0)
+
+    storage = JobStorage(":memory:")
+    job_yesterday_1 = JobItem(
+        platform="freelancer",
+        external_id="d-1",
+        title="Build RAG Chatbot",
+        description="AI project",
+        url="https://www.freelancer.com/projects/d-1",
+        budget_type="fixed",
+        budget_min=500,
+        budget_max=1000,
+        currency="USD",
+        client_country="United Kingdom",
+        skills=["Python", "AI Chatbot"],
+    )
+    job_yesterday_2 = JobItem(
+        platform="freelancer",
+        external_id="d-2",
+        title="Simple Logo",
+        description="Design",
+        url="https://www.freelancer.com/projects/d-2",
+        client_country="India",
+        skills=["Graphic Design"],
+    )
+    job_today = JobItem(
+        platform="freelancer",
+        external_id="d-3",
+        title="Today Project",
+        description="Should not be counted in yesterday summary",
+        url="https://www.freelancer.com/projects/d-3",
+        client_country="Australia",
+        skills=["Java"],
+    )
+
+    storage.save_job(
+        job_yesterday_1,
+        status="notified",
+        analysis=AIAnalysisResult(
+            match_score=91,
+            is_recommended=True,
+            matched_skills=["Python", "AI Chatbot"],
+            summary_zh="构建 RAG 智能客服。",
+            risk_flags=[],
+            proposal_en="Hello, I can build your RAG chatbot.",
+            proposal_zh="您好，我可以为您搭建 RAG 智能客服。",
+        ),
+        notified=True,
+    )
+    storage.save_job(job_yesterday_2, status="filtered_l1", reject_reason="命中排除词")
+    storage.save_job(job_today, status="dry_run")
+
+    # 手动设置 created_at 验证东八区 2026-12-15 边界（UTC 2026-12-14 16:00 ~ 2026-12-15 15:59）
+    with storage._conn:
+        storage._conn.execute(
+            "UPDATE jobs SET created_at = '2026-12-15T02:00:00+00:00' WHERE external_id = 'd-1'"
+        )
+        storage._conn.execute(
+            "UPDATE jobs SET created_at = '2026-12-14T16:30:00+00:00' WHERE external_id = 'd-2'"
+        )
+        storage._conn.execute(
+            "UPDATE jobs SET created_at = '2026-12-15T16:05:00+00:00' WHERE external_id = 'd-3'"
+        )
+
+    cfg = AppConfig()
+    notifier = _MockNotifier()
+    summary = run_daily_summary(
+        config=cfg,
+        storage=storage,
+        notifiers=[notifier],
+        target_date=date(2026, 12, 15),
+        dry_run=False,
+    )
+
+    assert summary["date_str"] == "2026-12-15"
+    assert summary["total"] == 2
+    assert summary["by_status"]["notified"] == 1
+    assert summary["by_status"]["filtered_l1"] == 1
+    assert summary["top_jobs"][0]["match_score"] == 91
+    assert summary["top_jobs"][0]["client_country"] == "United Kingdom"
+
+    assert len(notifier.sent_texts) == 1
+    sent_title, sent_body = notifier.sent_texts[0]
+    assert "2026-12-15" in sent_title
+    assert "Build RAG Chatbot" in sent_body
+    assert "United Kingdom" in sent_body
+    assert "AI Chatbot" in sent_body
+
+    # 验证无数据日期的友好提示文案
+    empty_md = format_daily_summary_markdown(storage.get_daily_summary(target_date=date(2026, 1, 1)))
+    assert "昨日未采集到任何新项目" in empty_md
 
     storage.close()

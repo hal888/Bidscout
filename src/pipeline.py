@@ -77,6 +77,10 @@ class RadarPipeline:
                 logger.exception(f"[Pipeline] 处理项目异常 ({job.platform}:{job.external_id}): {exc}")
                 stats["failed"] += 1
 
+        # 本轮有新项目入库时，同步刷新各平台高频技能 Top 50 汇总表
+        if stats["total"] > stats["skipped_dup"]:
+            self.storage.refresh_top_skills(limit=50)
+
         logger.info(f"[Pipeline] 本轮处理完成，统计={stats}")
         return stats
 

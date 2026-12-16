@@ -72,22 +72,44 @@ class FreelancerApiSource(BaseSource):
         logger.info(f"[FreelancerAPI] 本轮共拉取去重后项目 {len(collected)} 条")
         return list(collected.values())
 
+    def _build_query_params(self, query: str) -> list[tuple[str, Any]]:
+        """
+        构造 Freelancer 官方 API 请求参数列表。
+
+        使用 (key, value) 元组列表，确保多值技能参数 `jobs[]` 能够按官方规范正确编码
+        （例如 jobs[]=3380&jobs[]=7&jobs[]=13，服务端按 OR 逻辑匹配）。
+
+        参数：
+            query: 可选全文搜索关键词，为空时不传 query 参数
+
+        返回：
+            可直接传给 httpx.Client.get(..., params=...) 的参数元组列表
+        """
+        params: list[tuple[str, Any]] = [
+            ("limit", self.config.limit_per_query),
+            ("offset", 0),
+            ("full_description", "true"),
+            ("job_details", "true"),
+            ("user_details", "true"),
+            ("user_status", "true"),
+            # 按发布时间降序拉取最新项目；切勿传 reverse_sort="false"（Freelancer 服务端会将非空字符串视为真值而反序返回旧单）
+            ("sort_field", "submitdate"),
+        ]
+
+        # 注入官方技能 ID 列表（对应网页筛选 URL 中的 projectSkills=...）
+        for skill_id in self.config.skill_ids:
+            params.append(("jobs[]", skill_id))
+
+        if query.strip():
+            params.append(("query", query.strip()))
+
+        return params
+
     def _fetch_single_query(self, client: httpx.Client, query: str) -> list[JobItem]:
         """
-        执行单个关键词的 API 请求，并将响应体解析为 JobItem 列表。
+        执行单次 API 请求，并将响应体解析为 JobItem 列表。
         """
-        params: dict[str, Any] = {
-            "limit": self.config.limit_per_query,
-            "offset": 0,
-            "full_description": "true",
-            "job_details": "true",
-            "user_details": "true",
-            "user_status": "true",
-            "sort_field": "time_submitted",
-            "reverse_sort": "false",
-        }
-        if query.strip():
-            params["query"] = query.strip()
+        params = self._build_query_params(query)
 
         try:
             resp = client.get(self.BASE_URL, params=params)
@@ -160,6 +182,10 @@ class FreelancerApiSource(BaseSource):
             else None
         )
 
+        # 提取平台返回的币种对美元实时汇率（1 单位原币种 = ? USD）
+        raw_rate = currency_info.get("exchange_rate")
+        exchange_rate = float(raw_rate) if isinstance(raw_rate, (int, float)) and raw_rate > 0 else None
+
         return JobItem(
             platform="freelancer",
             external_id=str(proj_id),
@@ -170,6 +196,7 @@ class FreelancerApiSource(BaseSource):
             budget_min=budget_info.get("minimum"),
             budget_max=budget_info.get("maximum"),
             currency=currency_info.get("code") or "USD",
+            exchange_rate=exchange_rate,
             skills=skills,
             bid_count=int(bid_count) if isinstance(bid_count, int) else None,
             payment_verified=bool(payment_verified) if payment_verified is not None else None,

@@ -8,18 +8,23 @@
 """
 
 import argparse
+from datetime import date
 import signal
 import sys
 from pathlib import Path
+from typing import Optional
 
 from apscheduler.schedulers.blocking import BlockingScheduler
+from apscheduler.triggers.cron import CronTrigger
 from loguru import logger
 
 from src.ai.analyzer import AIJobAnalyzer
 from src.config import AppConfig, load_config
 from src.filters.rule_filter import RuleFilter
-from src.notifiers.base import BaseNotifier
+from src.models import UTC_PLUS_8
+from src.notifiers.base import BaseNotifier, format_daily_summary_markdown
 from src.notifiers.dingtalk import DingTalkNotifier
+from src.notifiers.feishu import FeishuNotifier
 from src.notifiers.telegram import TelegramNotifier
 from src.notifiers.wecom import WeComNotifier
 from src.pipeline import RadarPipeline
@@ -55,6 +60,10 @@ def build_notifiers(config: AppConfig) -> list[BaseNotifier]:
     if config.notifiers.dingtalk_enabled:
         notifiers.append(
             DingTalkNotifier(config.secrets.dingtalk_webhook_url, config.secrets.dingtalk_secret)
+        )
+    if config.notifiers.feishu_enabled:
+        notifiers.append(
+            FeishuNotifier(config.secrets.feishu_webhook_url, config.secrets.feishu_secret)
         )
     if config.notifiers.telegram_enabled:
         notifiers.append(
@@ -118,14 +127,222 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="冷启动演练模式：将拉取到的项目入库去重，但不调用 AI 与推送",
     )
+    parser.add_argument(
+        "--stats-skills",
+        action="store_true",
+        help="统计并输出数据库中已采集项目的官方技能关键字排行后立即退出",
+    )
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=50,
+        help="配合 --stats-skills 使用，指定输出并保存前 N 个高频技能（默认: 50）",
+    )
+    parser.add_argument(
+        "--status",
+        default="",
+        help="配合 --stats-skills 使用，按项目状态筛选（如 notified / filtered_ai / filtered_l1 / dry_run）",
+    )
+    parser.add_argument(
+        "--platform",
+        default="",
+        help="配合 --stats-skills 使用，按平台筛选（如 freelancer / upwork_email）；留空则按平台分组展示",
+    )
+    parser.add_argument(
+        "--daily-summary",
+        action="store_true",
+        help="立即生成并推送昨日（或 --summary-date 指定日期）采集总结后退出（配合 --dry-run 仅打印不推送）",
+    )
+    parser.add_argument(
+        "--summary-date",
+        default="",
+        help="配合 --daily-summary 使用，指定统计日期（格式 YYYY-MM-DD，默认东八区昨天）",
+    )
     return parser.parse_args()
+
+
+def parse_daily_summary_time(time_str: str) -> tuple[int, int]:
+    """
+    解析每日总结推送时间字符串（格式 HH:MM，24 小时制）。
+
+    参数：
+        time_str: 配置的推送时间字符串，例如 "07:00"
+
+    返回：
+        (hour, minute) 元组；若格式非法则回退为默认 (7, 0)
+    """
+    try:
+        hour_str, minute_str = time_str.strip().split(":", maxsplit=1)
+        hour, minute = int(hour_str), int(minute_str)
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return hour, minute
+    except (ValueError, AttributeError):
+        pass
+    logger.warning(f"[DailySummary] 配置时间 '{time_str}' 格式无效，已回退默认 07:00 (UTC+8)")
+    return 7, 0
+
+
+def run_daily_summary(
+    config: AppConfig,
+    storage: JobStorage,
+    notifiers: list[BaseNotifier],
+    target_date: Optional[date] = None,
+    dry_run: bool = False,
+) -> dict:
+    """
+    汇总昨日（或指定日期）采集的项目数据，并推送至所有已启用渠道。
+
+    参数：
+        config: 全局应用配置
+        storage: SQLite 存储实例
+        notifiers: 已启用的推送渠道列表
+        target_date: 可选统计日期（默认东八区昨天）
+        dry_run: 若为 True，仅输出总结内容到控制台，不实际发送推送
+
+    返回：
+        JobStorage.get_daily_summary() 返回的统计字典
+    """
+    summary = storage.get_daily_summary(
+        target_date=target_date,
+        top_jobs=config.daily_summary.top_jobs,
+        top_skills=config.daily_summary.top_skills,
+    )
+    title = f"📊 BidScout 每日采集总结 | {summary['date_str']}"
+    content = format_daily_summary_markdown(summary)
+
+    if dry_run:
+        print("=" * 64)
+        print(title)
+        print("=" * 64)
+        print(content)
+        return summary
+
+    if not notifiers:
+        logger.warning("[DailySummary] 未启用任何推送渠道，跳过日报推送")
+        return summary
+
+    success_count = 0
+    for notifier in notifiers:
+        if notifier.send_text(title, content):
+            success_count += 1
+            logger.info(f"[DailySummary] 已通过 {notifier.name} 成功推送 {summary['date_str']} 采集总结")
+        else:
+            logger.error(f"[DailySummary] 渠道 {notifier.name} 推送每日总结失败")
+
+    logger.info(
+        f"[DailySummary] {summary['date_str']} 汇总完成（共 {summary['total']} 条），成功推送渠道数: {success_count}/{len(notifiers)}"
+    )
+    return summary
+
+
+def print_skill_stats(
+    storage: JobStorage,
+    limit: int = 50,
+    status: str = "",
+    platform: str = "",
+) -> None:
+    """
+    按平台维度格式化打印数据库中的高频技能关键字排行榜，
+    并在未限定 status 时自动将各平台 Top N 刷新保存到 skill_stats 表。
+
+    参数：
+        storage: SQLite 存储实例
+        limit: 每个平台展示与保存前 N 个高频技能（默认 50）
+        status: 可选状态过滤条件
+        platform: 可选平台过滤条件；为空时按平台分块独立展示
+    """
+    status_filter = status.strip() or None
+    platform_filter = platform.strip() or None
+
+    # 全状态统计时，同步把最新分平台 Top N 持久化写入 skill_stats 表
+    saved_counts: dict[str, int] = {}
+    if not status_filter:
+        saved_counts = storage.refresh_top_skills(limit=limit, platform=platform_filter)
+
+    report = storage.get_skill_stats(
+        limit=limit,
+        status=status_filter,
+        platform=platform_filter,
+    )
+    by_platform: dict[str, dict] = report["by_platform"]
+
+    scope_parts = [
+        f"platform={platform_filter}" if platform_filter else "全部平台（按平台分组）",
+        f"status={status_filter}" if status_filter else "全部状态",
+    ]
+    print("=" * 64)
+    print(f"BidScout 技能关键字统计（{' | '.join(scope_parts)}）")
+    print(
+        f"总项目数: {report['total_jobs']} | 含官方技能标签项目数: {report['jobs_with_skills']}"
+    )
+    print("=" * 64)
+
+    if not by_platform:
+        print("暂无符合条件的项目数据。")
+        return
+
+    # 按平台分块输出各自的 Top N 技能排行，避免不同平台的技能命名体系混淆
+    for plat_name, plat_report in by_platform.items():
+        plat_total = plat_report["total_jobs"]
+        plat_with_skills = plat_report["jobs_with_skills"]
+        plat_top = plat_report["top_skills"]
+
+        print(
+            f"\n[平台: {plat_name}] 总项目数: {plat_total} | 含官方技能标签: {plat_with_skills}"
+        )
+        print("-" * 64)
+        if not plat_top:
+            print("  暂无已入库的官方技能标签数据。")
+            continue
+
+        for idx, (skill_name, count) in enumerate(plat_top, start=1):
+            ratio = (count / plat_with_skills * 100.0) if plat_with_skills else 0.0
+            print(f"  {idx:>2}. {skill_name:<32} {count:>4} 次 ({ratio:5.1f}%)")
+
+    if saved_counts:
+        print("\n" + "=" * 64)
+        print(f"已同步保存至 SQLite 表 skill_stats（每平台 Top {limit}）: {saved_counts}")
 
 
 def main() -> None:
     """主程序入口函数。"""
     args = parse_args()
     config = load_config(config_path=args.config, env_path=args.env)
+
+    # 若仅查询技能统计，直接读取 SQLite 输出报表并退出，不启动采集与调度
+    if args.stats_skills:
+        storage = JobStorage(config.storage.db_path)
+        try:
+            print_skill_stats(
+                storage,
+                limit=args.top,
+                status=args.status,
+                platform=args.platform,
+            )
+        finally:
+            storage.close()
+        return
+
     setup_logging(config.storage.log_dir)
+
+    # 若手动触发每日总结，执行一次后立即退出
+    if args.daily_summary:
+        storage = JobStorage(config.storage.db_path)
+        notifiers = build_notifiers(config)
+        target_dt: Optional[date] = None
+        if args.summary_date.strip():
+            target_dt = date.fromisoformat(args.summary_date.strip())
+        try:
+            run_daily_summary(
+                config=config,
+                storage=storage,
+                notifiers=notifiers,
+                target_date=target_dt,
+                dry_run=args.dry_run,
+            )
+        finally:
+            storage.close()
+        return
 
     logger.info("==================================================")
     logger.info("🚀 BidScout（轻量接单雷达）启动中...")
@@ -174,6 +391,21 @@ def main() -> None:
             coalesce=True,
         )
         logger.info(f"已注册定时任务: {source.name}（每 {interval_minutes} 分钟执行一次）")
+
+    # 注册每日采集总结定时任务（默认每天上午 07:00 UTC+8 总结昨日采集项目）
+    if config.daily_summary.enabled:
+        summary_hour, summary_minute = parse_daily_summary_time(config.daily_summary.time)
+        scheduler.add_job(
+            run_daily_summary,
+            trigger=CronTrigger(hour=summary_hour, minute=summary_minute, timezone=UTC_PLUS_8),
+            args=[config, storage, notifiers],
+            id="job_daily_summary",
+            max_instances=1,
+            coalesce=True,
+        )
+        logger.info(
+            f"已注册定时任务: daily_summary（每天 {summary_hour:02d}:{summary_minute:02d} UTC+8 总结昨日采集项目）"
+        )
 
     def _graceful_exit(signum, frame):
         """响应 Ctrl+C 或容器停止信号，安全关闭调度器与数据库。"""

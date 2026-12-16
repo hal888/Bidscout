@@ -28,7 +28,11 @@ class FreelancerSourceConfig(BaseModel):
 
     enabled: bool = Field(default=True, description="是否启用 Freelancer API 采集")
     limit_per_query: int = Field(default=15, ge=1, le=50, description="单次查询返回项目条数上限")
-    queries: list[str] = Field(default_factory=list, description="检索关键词列表")
+    skill_ids: list[int] = Field(
+        default_factory=list,
+        description="官方技能 ID 列表（映射为 API 参数 jobs[]，OR 匹配，与网页 projectSkills 一致）",
+    )
+    queries: list[str] = Field(default_factory=list, description="全文检索关键词列表（可与 skill_ids 组合或留空）")
 
 
 class EmailImapSourceConfig(BaseModel):
@@ -74,6 +78,7 @@ class NotifiersConfig(BaseModel):
 
     wecom_enabled: bool = Field(default=True, description="是否启用企业微信群机器人推送")
     dingtalk_enabled: bool = Field(default=False, description="是否启用钉钉群机器人推送")
+    feishu_enabled: bool = Field(default=False, description="是否启用飞书群机器人推送")
     telegram_enabled: bool = Field(default=False, description="是否启用 Telegram Bot 推送")
     quiet_hours: str = Field(default="", description="夜间免打扰时段，格式 HH:MM-HH:MM，如 02:00-07:30")
 
@@ -83,6 +88,18 @@ class StorageConfig(BaseModel):
 
     db_path: str = Field(default="data/bidscout.db", description="SQLite 数据库文件路径")
     log_dir: str = Field(default="data/logs", description="日志文件目录")
+
+
+class DailySummaryConfig(BaseModel):
+    """每日定时采集总结配置（默认每天上午 07:00 UTC+8 总结昨日采集情况）。"""
+
+    enabled: bool = Field(default=True, description="是否启用每日昨日采集总结定时推送")
+    time: str = Field(
+        default="07:00",
+        description="每日推送时间（东八区 24 小时制，格式 HH:MM，如 07:00）",
+    )
+    top_jobs: int = Field(default=5, ge=1, le=20, description="日报中重点展示的高分项目条数")
+    top_skills: int = Field(default=10, ge=1, le=30, description="日报中展示的高频技能条数")
 
 
 class SecretsConfig(BaseModel):
@@ -102,6 +119,8 @@ class SecretsConfig(BaseModel):
     wecom_webhook_url: str = ""
     dingtalk_webhook_url: str = ""
     dingtalk_secret: str = ""
+    feishu_webhook_url: str = ""
+    feishu_secret: str = ""
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
 
@@ -115,6 +134,7 @@ class AppConfig(BaseModel):
     ai: AIConfig = Field(default_factory=AIConfig)
     notifiers: NotifiersConfig = Field(default_factory=NotifiersConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
+    daily_summary: DailySummaryConfig = Field(default_factory=DailySummaryConfig)
     secrets: SecretsConfig = Field(default_factory=SecretsConfig)
 
 
@@ -162,6 +182,8 @@ def load_config(
         wecom_webhook_url=os.getenv("WECOM_WEBHOOK_URL", "").strip(),
         dingtalk_webhook_url=os.getenv("DINGTALK_WEBHOOK_URL", "").strip(),
         dingtalk_secret=os.getenv("DINGTALK_SECRET", "").strip(),
+        feishu_webhook_url=os.getenv("FEISHU_WEBHOOK_URL", "").strip(),
+        feishu_secret=os.getenv("FEISHU_SECRET", "").strip(),
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", "").strip(),
     )
