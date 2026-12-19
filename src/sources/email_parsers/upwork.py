@@ -20,6 +20,12 @@ UPWORK_JOB_URL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# 从 Upwork 提醒邮件正文中提取雇主所在国家（如 "Location: United States" / "Client location: Australia"）
+UPWORK_COUNTRY_PATTERN = re.compile(
+    r"(?:client\s+location|location|country)\s*[:：]\s*([A-Za-z][A-Za-z\s\-]{1,35}?)(?=\s*(?:\||·|•|,|\n|$|budget|est\.|posted|payment))",
+    re.IGNORECASE,
+)
+
 
 def parse_upwork_email(
     subject: str,
@@ -71,6 +77,7 @@ def parse_upwork_email(
                     title=title[:200],
                     description=snippet[:2500],
                     url=clean_url,
+                    client_country=_extract_client_country(snippet),
                     published_at=received_at,
                     raw_payload=snippet[:2500],
                 )
@@ -91,6 +98,7 @@ def parse_upwork_email(
                     title=subject.strip() or "Upwork Job Alert",
                     description=(text_body or subject).strip()[:2500],
                     url=clean_url,
+                    client_country=_extract_client_country(text_body or ""),
                     published_at=received_at,
                     raw_payload=(text_body or "")[:2500],
                 )
@@ -123,3 +131,14 @@ def _extract_upwork_id(url: str) -> str:
     if match:
         return match.group(1)
     return hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+
+
+def _extract_client_country(text: str) -> Optional[str]:
+    """尝试从 Upwork 邮件摘要中提取雇主国家名称。"""
+    if not text:
+        return None
+    match = UPWORK_COUNTRY_PATTERN.search(text)
+    if not match:
+        return None
+    country = match.group(1).strip(" .-|•·")
+    return country or None

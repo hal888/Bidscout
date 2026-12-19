@@ -8,7 +8,7 @@
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 # 东八区（北京时间）时区常量
 UTC_PLUS_8 = timezone(timedelta(hours=8))
@@ -150,4 +150,27 @@ class AIAnalysisResult(BaseModel):
     summary_zh: str = Field(..., description="中文核心需求与痛点摘要")
     risk_flags: list[str] = Field(default_factory=list, description="潜在风险与避坑提示")
     proposal_en: str = Field(..., description="定制英文提案草稿（不含 < > 等敏感 HTML 字符）")
-    proposal_zh: str = Field(default="", description="中文对照说明")
+    proposal_zh: str = Field(default="", description="提案译文（兼容旧字段，与 proposal_translation 保持同步）")
+    proposal_translation: str = Field(
+        default="",
+        description="英文提案的完整译文（按配置的目标语言生成，默认中文）",
+    )
+    proposal_translation_language: str = Field(
+        default="中文",
+        description="提案译文的目标语言名称（如 中文 / 日本語）",
+    )
+    proposal_skill: str = Field(
+        default="",
+        description="生成本条提案所使用的竞标 Skill 名称（便于不同 Skill 效果对比）",
+    )
+
+    @model_validator(mode="after")
+    def _sync_proposal_translation(self) -> "AIAnalysisResult":
+        """保持 proposal_translation 与历史字段 proposal_zh 双向兼容同步。"""
+        translation = self.proposal_translation.strip()
+        legacy_zh = self.proposal_zh.strip()
+        if translation and not legacy_zh:
+            self.proposal_zh = translation
+        elif legacy_zh and not translation:
+            self.proposal_translation = legacy_zh
+        return self

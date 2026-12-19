@@ -16,8 +16,21 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from src.ai.analyzer import AIJobAnalyzer, lint_proposal_text, sanitize_proposal_text
-from src.config import AIConfig, AppConfig, FilterConfig, FreelancerSourceConfig, SecretsConfig
+from src.ai.analyzer import (
+    AIJobAnalyzer,
+    lint_proposal_text,
+    list_available_skills,
+    sanitize_proposal_text,
+)
+from src.config import (
+    AIConfig,
+    AppConfig,
+    EleduckSourceConfig,
+    FilterConfig,
+    FreelancerSourceConfig,
+    SecretsConfig,
+    V2exSourceConfig,
+)
 from src.filters.rule_filter import RuleFilter
 from src.main import build_notifiers, parse_daily_summary_time, run_daily_summary
 from src.models import AIAnalysisResult, JobItem
@@ -29,8 +42,10 @@ from src.notifiers.base import (
 from src.notifiers.feishu import FeishuNotifier
 from src.notifiers.telegram import TelegramNotifier
 from src.pipeline import RadarPipeline
+from src.sources.eleduck_api import EleduckApiSource
 from src.sources.email_parsers.upwork import parse_upwork_email
 from src.sources.freelancer_api import FreelancerApiSource
+from src.sources.v2ex_api import V2exApiSource
 from src.storage import JobStorage
 
 
@@ -145,7 +160,7 @@ def test_parse_upwork_email() -> None:
 
 
 def test_sanitize_proposal_text() -> None:
-    """验证英文提案清洗函数能彻底移除 < >、破折号与模板废话，并按长度安全截断。"""
+    """验证英文提案清洗函数能彻底移除 < >、破折号与模板废话，并完整保留正文不做省略号截断。"""
     raw = (
         "Dear Hiring Manager, I hope this finds you well. "
         "Response time <100ms — latency < 10 minutes, scale >5M users, 3–5 days, ODS->DWD->ADS."
@@ -163,10 +178,12 @@ def test_sanitize_proposal_text() -> None:
     assert "3-5 days" in cleaned
     assert "to" in cleaned
 
-    long_text = " ".join(["word"] * 300)
-    shortened = sanitize_proposal_text(long_text, max_chars=120)
-    assert len(shortened) <= 120
-    assert shortened.endswith("...")
+    # 即使超过建议 max_chars，也不得做 "..." 截断，确保推送的英文提案始终完整
+    long_text = " ".join([f"word{i}" for i in range(150)])
+    full_result = sanitize_proposal_text(long_text, max_chars=120)
+    assert full_result == long_text
+    assert not full_result.endswith("...")
+    assert "word149" in full_result
 
 
 def test_proposal_lint_and_five_move_prompt() -> None:
@@ -188,12 +205,177 @@ def test_proposal_lint_and_five_move_prompt() -> None:
     )
     assert lint_proposal_text(clean_text) == []
 
-    # 验证 System Prompt 已融入五步法与去 AI 味硬禁令
+    # 验证 System Prompt 已融入五步法、去 AI 味硬禁令与可配置提案翻译语言
     analyzer = AIJobAnalyzer(AIConfig(profile_path="nonexistent.md"), SecretsConfig())
     prompt = analyzer._build_system_prompt()
     assert "五步法" in prompt
     assert "Action Plan" in prompt
     assert "delve" in prompt
+    assert "proposal_translation" in prompt
+    assert "中文" in prompt
+
+    # 验证自定义翻译目标语言（例如 日本語）与留空关闭翻译时的 Prompt 行为
+    jp_analyzer = AIJobAnalyzer(
+        AIConfig(profile_path="nonexistent.md", proposal_translation_language="日本語"),
+        SecretsConfig(),
+    )
+    assert "日本語" in jp_analyzer._build_system_prompt()
+
+    no_trans_analyzer = AIJobAnalyzer(
+        AIConfig(profile_path="nonexistent.md", proposal_translation_language=""),
+        SecretsConfig(),
+    )
+    assert "未开启提案翻译" in no_trans_analyzer._build_system_prompt()
+
+
+def test_proposal_translation_sync_and_notifier_rendering() -> None:
+    """验证提案译文字段双向兼容及飞书/企微钉钉/Telegram 推送完整展示英文提案与译文。"""
+    job = JobItem(
+        platform="freelancer",
+        external_id="trans-001",
+        title="Build Analytics API",
+        description="Need Python FastAPI backend.",
+        url="https://www.freelancer.com/projects/trans-001",
+        budget_type="fixed",
+        budget_min=400,
+        budget_max=800,
+    )
+
+    # 1. 验证 proposal_translation 自动同步到 proposal_zh，且各渠道完整展示译文与语言标签
+    analysis_jp = AIAnalysisResult(
+        match_score=90,
+        is_recommended=True,
+        matched_skills=["Python", "FastAPI"],
+        summary_zh="客户需要开发数据分析后端 API。",
+        risk_flags=[],
+        proposal_en="Hi, I can build your FastAPI analytics backend end to end. Which database are you using?",
+        proposal_translation="こんにちは、FastAPI分析バックエンドを一貫して構築できます。ご利用のデータベースは何ですか？",
+        proposal_translation_language="日本語",
+    )
+    assert analysis_jp.proposal_zh == analysis_jp.proposal_translation
+
+    feishu_payload = FeishuNotifier("https://open.feishu.cn/open-apis/bot/v2/hook/test")._build_payload(
+        job, analysis_jp
+    )
+    feishu_contents = [
+        el["text"]["content"]
+        for el in feishu_payload["card"]["elements"]
+        if el.get("tag") == "div"
+    ]
+    feishu_joined = "\n".join(feishu_contents)
+    assert analysis_jp.proposal_en in feishu_joined
+    assert "提案翻译（日本語）" in feishu_joined
+    assert analysis_jp.proposal_translation in feishu_joined
+
+    md_text = format_markdown_message(job, analysis_jp)
+    assert analysis_jp.proposal_en in md_text
+    assert "提案翻译（日本語）" in md_text
+    assert analysis_jp.proposal_translation in md_text
+
+    tg_html = TelegramNotifier._format_html_message(job, analysis_jp)
+    assert analysis_jp.proposal_en in tg_html
+    assert "提案翻译（日本語）" in tg_html
+    assert analysis_jp.proposal_translation in tg_html
+
+    # 2. 验证历史字段 proposal_zh 也会自动回填到 proposal_translation（默认展示中文标签）
+    analysis_zh = AIAnalysisResult(
+        match_score=85,
+        is_recommended=True,
+        matched_skills=["Python"],
+        summary_zh="需要 Python 脚本。",
+        proposal_en="Hi, I can deliver this Python automation script cleanly.",
+        proposal_zh="您好，我可以高质量交付这个 Python 自动化脚本。",
+    )
+    assert analysis_zh.proposal_translation == analysis_zh.proposal_zh
+    assert "提案翻译（中文）" in format_markdown_message(job, analysis_zh)
+
+    # 3. 验证译文为空时不渲染多余的翻译区块
+    analysis_no_trans = AIAnalysisResult(
+        match_score=82,
+        is_recommended=True,
+        matched_skills=["Python"],
+        summary_zh="需要 Python 脚本。",
+        proposal_en="Hi, I can deliver this cleanly.",
+        proposal_translation="",
+        proposal_translation_language="",
+    )
+    assert "提案翻译" not in format_markdown_message(job, analysis_no_trans)
+
+
+def test_configurable_proposal_skills_loading_storage_and_display(tmp_path: Path) -> None:
+    """验证多竞标 Skill 发现、动态加载切换、兜底回退、SQLite 记录与推送展示。"""
+    # 1. 验证 4 个内置竞标 Skill 均已就绪
+    available = list_available_skills(".agents/skills")
+    for expected_skill in (
+        "bid-proposal",
+        "upwork-proposal-writing-skill",
+        "upwork-proposal-generator",
+        "upwork-skills",
+    ):
+        assert expected_skill in available
+
+    # 2. 验证切换不同 Skill 时 System Prompt 正确加载对应方法论且移除 YAML Frontmatter
+    skill_markers = {
+        "upwork-proposal-writing-skill": "fahadqaseem/upwork-proposal-writing-skill",
+        "upwork-proposal-generator": "Writer-Judge",
+        "upwork-skills": "Top Rated Plus",
+    }
+    for skill_name, marker in skill_markers.items():
+        analyzer = AIJobAnalyzer(
+            AIConfig(profile_path="nonexistent.md", proposal_skill=skill_name),
+            SecretsConfig(),
+        )
+        assert analyzer.proposal_skill_name == skill_name
+        prompt = analyzer._build_system_prompt()
+        assert f"【{skill_name}】" in prompt
+        assert marker in prompt
+        assert f"name: {skill_name}" not in prompt
+
+    # 3. 验证不存在的 Skill 名称能安全回退至内置规则而不抛异常
+    fallback_analyzer = AIJobAnalyzer(
+        AIConfig(profile_path="nonexistent.md", proposal_skill="nonexistent-skill"),
+        SecretsConfig(),
+    )
+    assert fallback_analyzer.proposal_skill_text == ""
+    assert "五步法" in fallback_analyzer._build_system_prompt()
+
+    # 4. 验证 Skill 名称在推送渠道展示与 SQLite 持久化
+    job = JobItem(
+        platform="freelancer",
+        external_id="skill-ab-001",
+        title="Optimize PostgreSQL Queries",
+        description="Need query optimization.",
+        url="https://www.freelancer.com/projects/skill-ab-001",
+    )
+    analysis = AIAnalysisResult(
+        match_score=89,
+        is_recommended=True,
+        matched_skills=["PostgreSQL"],
+        summary_zh="优化 PostgreSQL 慢查询。",
+        proposal_en="Your checkout query stalls because of missing composite indexes.",
+        proposal_translation="您的结账查询变慢是因为缺少联合索引。",
+        proposal_skill="upwork-proposal-writing-skill",
+    )
+
+    feishu_payload = FeishuNotifier("https://open.feishu.cn/open-apis/bot/v2/hook/test")._build_payload(
+        job, analysis
+    )
+    feishu_joined = "\n".join(
+        el["text"]["content"]
+        for el in feishu_payload["card"]["elements"]
+        if el.get("tag") == "div"
+    )
+    assert "Skill: upwork-proposal-writing-skill" in feishu_joined
+    assert "Skill: upwork-proposal-writing-skill" in format_markdown_message(job, analysis)
+    assert "Skill: upwork-proposal-writing-skill" in TelegramNotifier._format_html_message(job, analysis)
+
+    storage = JobStorage(str(tmp_path / "skill_ab.db"))
+    storage.save_job(job, status="notified", analysis=analysis, notified=True)
+    row = storage._conn.execute(
+        "SELECT proposal_skill FROM jobs WHERE external_id = ?", ("skill-ab-001",)
+    ).fetchone()
+    assert row["proposal_skill"] == "upwork-proposal-writing-skill"
+    storage.close()
 
 
 def test_pipeline_end_to_end_and_dedup() -> None:
@@ -461,10 +643,53 @@ def test_freelancer_api_skill_ids_query_params() -> None:
     assert all(key != "reverse_sort" for key, _ in params_no_query)
     assert ("sort_field", "submitdate") in params_no_query
 
-    # 2. 同时带 query 时，jobs[] 与 query 均可正确叠加
+    # 2. 同时带 query 时，jobs[] 与 query 均可正确叠加，且包含国家/位置详情参数
     params_with_query = source._build_query_params("FastAPI")
     assert ("query", "FastAPI") in params_with_query
     assert ("jobs[]", 13) in params_with_query
+    assert ("user_country_details", "true") in params_with_query
+    assert ("location_details", "true") in params_with_query
+
+    # 3. 验证多路径客户国家提取（优先 users[owner_id].location.country.name，缺失时回退 code / proj.location）
+    proj_with_owner = {
+        "id": 9001,
+        "title": "Build API",
+        "owner_id": 42,
+        "type": "fixed",
+        "budget": {"minimum": 100, "maximum": 300},
+        "currency": {"code": "USD", "exchange_rate": 1.0},
+    }
+    users_map = {
+        "42": {
+            "status": {"payment_verified": True},
+            "location": {"country": {"name": "United States", "code": "US"}},
+        }
+    }
+    parsed_1 = source._parse_project(proj_with_owner, users_map)
+    assert parsed_1 is not None
+    assert parsed_1.client_country == "United States"
+    assert parsed_1.payment_verified is True
+
+    proj_fallback = {
+        "id": 9002,
+        "title": "Fallback Country",
+        "owner_id": 99,
+        "location": {"country": {"name": None, "code": "gb"}},
+    }
+    parsed_2 = source._parse_project(proj_fallback, {})
+    assert parsed_2 is not None
+    assert parsed_2.client_country == "GB"
+
+    # 4. 验证 Upwork 邮件摘要中的客户国家提取
+    upwork_html = """
+    <html><body><div>
+      <a href="https://www.upwork.com/jobs/Python-ETL_~01xyz999/">Python ETL Pipeline</a>
+      <p>Client location: Australia · Fixed-price $500</p>
+    </div></body></html>
+    """
+    upwork_jobs = parse_upwork_email("Upwork Alert", "", upwork_html)
+    assert len(upwork_jobs) == 1
+    assert upwork_jobs[0].client_country == "Australia"
 
 
 def test_budget_usd_conversion_and_utc8_publish_time() -> None:
@@ -626,3 +851,86 @@ def test_daily_summary_stats_rendering_and_schedule_time() -> None:
     assert "昨日未采集到任何新项目" in empty_md
 
     storage.close()
+
+
+def test_eleduck_api_source_parsing_and_filtering() -> None:
+    """验证电鸭社区公开 JSON API 帖子解析、城市提取、关闭过滤与标签白名单。"""
+    source = EleduckApiSource(
+        EleduckSourceConfig(enabled=True, category=5, pages=1, only_open=True, include_tags=["兼职"])
+    )
+    open_post = {
+        "id": "EQfZ99",
+        "title": "招聘兼职 Python + React 全栈工程师",
+        "summary": "远程协作，按里程碑结算。",
+        "published_at": "2026-12-18T11:06:07.393+08:00",
+        "closed": False,
+        "deleted": False,
+        "comments_count": 4,
+        "tags": [
+            {"name": "兼职远程", "tag_group": {"code": "job_type"}},
+            {"name": "开发", "tag_group": {"code": "skill_type"}},
+            {"name": "上海", "tag_group": {"code": "city"}},
+            {"name": "其它", "tag_group": {"code": "field"}},
+        ],
+    }
+    closed_post = {**open_post, "id": "EQfZ00", "closed": True}
+    unmatched_tag_post = {
+        **open_post,
+        "id": "EQfZ01",
+        "tags": [{"name": "全职远程", "tag_group": {"code": "job_type"}}],
+    }
+
+    assert source._should_keep_post(open_post) is True
+    assert source._should_keep_post(closed_post) is False
+    assert source._should_keep_post(unmatched_tag_post) is False
+
+    job = source._parse_post(open_post, detail_text="详细需求：熟悉 FastAPI 与 React。")
+    assert job is not None
+    assert job.platform == "eleduck"
+    assert job.external_id == "EQfZ99"
+    assert job.url == "https://eleduck.com/posts/EQfZ99"
+    assert job.client_country == "上海"
+    assert "兼职远程" in job.skills and "开发" in job.skills
+    assert "其它" not in job.skills
+    assert job.bid_count == 4
+    assert job.published_at is not None
+    assert "FastAPI" in job.description
+
+
+def test_v2ex_api_source_parsing_and_filtering() -> None:
+    """验证 V2EX 公开 JSON API 主题解析、已删除过滤与远程/兼职过滤逻辑。"""
+    source = V2exApiSource(
+        V2exSourceConfig(enabled=True, nodes=["remote", "jobs"], only_remote_or_freelance=True)
+    )
+    remote_topic = {
+        "id": 1265716,
+        "title": "招后端开发（支持远程兼职）",
+        "content": "熟悉 Python FastAPI 与 PostgreSQL，按里程碑结算。",
+        "url": "https://www.v2ex.com/t/1265716",
+        "created": 1797577785,
+        "replies": 3,
+        "deleted": 0,
+        "node": {"name": "jobs", "title": "酷工作"},
+    }
+    onsite_topic = {
+        **remote_topic,
+        "id": 1265717,
+        "title": "上海张江全职坐班 Java 架构师",
+        "content": "需现场打卡办公。",
+    }
+    deleted_topic = {**remote_topic, "id": 1265718, "deleted": 1}
+
+    assert source._should_keep_topic(remote_topic, "jobs") is True
+    assert source._should_keep_topic(onsite_topic, "jobs") is False
+    # remote 节点天然为远程岗位，直接放行
+    assert source._should_keep_topic(onsite_topic, "remote") is True
+    assert source._should_keep_topic(deleted_topic, "remote") is False
+
+    job = source._parse_topic(remote_topic, fallback_node="jobs")
+    assert job is not None
+    assert job.platform == "v2ex"
+    assert job.external_id == "1265716"
+    assert job.url == "https://www.v2ex.com/t/1265716"
+    assert job.bid_count == 3
+    assert "酷工作" in job.skills
+    assert job.published_at is not None

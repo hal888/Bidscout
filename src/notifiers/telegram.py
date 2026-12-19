@@ -102,9 +102,20 @@ class TelegramNotifier(BaseNotifier):
             parts.append(f"\n<b>📝 中文摘要</b>：\n{html.escape(analysis.summary_zh)}")
             if analysis.risk_flags:
                 parts.append(f"\n<b>⚠️ 风险提示</b>：{html.escape('；'.join(analysis.risk_flags))}")
-            parts.append(
-                f"\n<b>✉️ 英文提案草稿（点击复制）</b>：\n<pre>{html.escape(analysis.proposal_en)}</pre>"
+            skill_suffix = (
+                f" | Skill: {html.escape(analysis.proposal_skill.strip())}"
+                if analysis.proposal_skill.strip()
+                else ""
             )
+            parts.append(
+                f"\n<b>✉️ 英文提案草稿（点击复制{skill_suffix}）</b>：\n<pre>{html.escape(analysis.proposal_en)}</pre>"
+            )
+            translation_text = analysis.proposal_translation.strip()
+            if translation_text:
+                lang_label = analysis.proposal_translation_language.strip() or "中文"
+                parts.append(
+                    f"\n<b>🌐 提案翻译（{html.escape(lang_label)}）</b>：\n{html.escape(translation_text)}"
+                )
         else:
             preview = (job.description or "无详细描述")[:350]
             parts.append(f"\n<b>📝 需求摘录</b>：\n{html.escape(preview)}")

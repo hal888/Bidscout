@@ -29,8 +29,10 @@ from src.notifiers.telegram import TelegramNotifier
 from src.notifiers.wecom import WeComNotifier
 from src.pipeline import RadarPipeline
 from src.sources.base import BaseSource
+from src.sources.eleduck_api import EleduckApiSource
 from src.sources.email_imap import EmailImapSource
 from src.sources.freelancer_api import FreelancerApiSource
+from src.sources.v2ex_api import V2exApiSource
 from src.storage import JobStorage
 
 
@@ -89,6 +91,20 @@ def build_sources(config: AppConfig) -> list[tuple[BaseSource, int]]:
             (
                 EmailImapSource(config.sources.email_imap, config.secrets),
                 config.scheduler.email_interval_minutes,
+            )
+        )
+    if config.sources.eleduck.enabled:
+        sources.append(
+            (
+                EleduckApiSource(config.sources.eleduck),
+                config.scheduler.eleduck_interval_minutes,
+            )
+        )
+    if config.sources.v2ex.enabled:
+        sources.append(
+            (
+                V2exApiSource(config.sources.v2ex),
+                config.scheduler.v2ex_interval_minutes,
             )
         )
     return sources

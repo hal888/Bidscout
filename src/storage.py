@@ -44,6 +44,7 @@ class JobStorage:
                     platform          TEXT NOT NULL,
                     external_id       TEXT NOT NULL,
                     title             TEXT NOT NULL,
+                    description       TEXT,
                     url               TEXT NOT NULL,
                     budget_text       TEXT,
                     bid_count         INTEGER,
@@ -57,6 +58,12 @@ class JobStorage:
                     risk_flags        TEXT,
                     proposal_en       TEXT,
                     proposal_zh       TEXT,
+                    proposal_skill    TEXT,
+                    bid_status        TEXT DEFAULT 'new',
+                    bid_amount        TEXT,
+                    bid_notes         TEXT,
+                    bid_updated_at    TEXT,
+                    published_at      TEXT,
                     created_at        TEXT NOT NULL,
                     notified_at       TEXT,
                     UNIQUE(platform, external_id)
@@ -65,6 +72,21 @@ class JobStorage:
                 CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at);
                 CREATE INDEX IF NOT EXISTS idx_jobs_status_score ON jobs(status, match_score);
                 CREATE INDEX IF NOT EXISTS idx_jobs_platform_status ON jobs(platform, status);
+
+                CREATE TABLE IF NOT EXISTS proposal_variants (
+                    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id                INTEGER NOT NULL,
+                    skill_name            TEXT NOT NULL,
+                    proposal_en           TEXT NOT NULL,
+                    proposal_translation  TEXT,
+                    translation_language  TEXT DEFAULT '中文',
+                    match_score           INTEGER,
+                    created_at            TEXT NOT NULL,
+                    FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_proposal_variants_job_id
+                    ON proposal_variants(job_id);
 
                 CREATE TABLE IF NOT EXISTS skill_stats (
                     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -98,6 +120,20 @@ class JobStorage:
             self._conn.execute("ALTER TABLE jobs ADD COLUMN skills TEXT")
         if "client_country" not in existing_columns:
             self._conn.execute("ALTER TABLE jobs ADD COLUMN client_country TEXT")
+        if "proposal_skill" not in existing_columns:
+            self._conn.execute("ALTER TABLE jobs ADD COLUMN proposal_skill TEXT")
+        if "description" not in existing_columns:
+            self._conn.execute("ALTER TABLE jobs ADD COLUMN description TEXT")
+        if "bid_status" not in existing_columns:
+            self._conn.execute("ALTER TABLE jobs ADD COLUMN bid_status TEXT DEFAULT 'new'")
+        if "bid_amount" not in existing_columns:
+            self._conn.execute("ALTER TABLE jobs ADD COLUMN bid_amount TEXT")
+        if "bid_notes" not in existing_columns:
+            self._conn.execute("ALTER TABLE jobs ADD COLUMN bid_notes TEXT")
+        if "bid_updated_at" not in existing_columns:
+            self._conn.execute("ALTER TABLE jobs ADD COLUMN bid_updated_at TEXT")
+        if "published_at" not in existing_columns:
+            self._conn.execute("ALTER TABLE jobs ADD COLUMN published_at TEXT")
 
     def exists(self, platform: str, external_id: str) -> bool:
         """
@@ -119,7 +155,8 @@ class JobStorage:
         reject_reason: Optional[str] = None,
         analysis: Optional[AIAnalysisResult] = None,
         notified: bool = False,
-    ) -> None:
+        budget_text_override: Optional[str] = None,
+    ) -> int:
         """
         写入或更新项目处理记录。
 
@@ -132,6 +169,12 @@ class JobStorage:
         """
         now_iso = datetime.now(timezone.utc).isoformat()
         notified_at = now_iso if notified else None
+        published_iso: Optional[str] = None
+        if job.published_at is not None:
+            pub_dt = job.published_at
+            if pub_dt.tzinfo is None:
+                pub_dt = pub_dt.replace(tzinfo=timezone.utc)
+            published_iso = pub_dt.astimezone(timezone.utc).isoformat()
         payment_int = None if job.payment_verified is None else (1 if job.payment_verified else 0)
 
         risk_json = json.dumps(analysis.risk_flags, ensure_ascii=False) if analysis else None
@@ -143,12 +186,13 @@ class JobStorage:
             self._conn.execute(
                 """
                 INSERT INTO jobs (
-                    platform, external_id, title, url, budget_text, bid_count,
+                    platform, external_id, title, description, url, budget_text, bid_count,
                     payment_verified, client_country, skills, status, reject_reason, match_score,
-                    summary_zh, risk_flags, proposal_en, proposal_zh,
-                    created_at, notified_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    summary_zh, risk_flags, proposal_en, proposal_zh, proposal_skill,
+                    published_at, created_at, notified_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(platform, external_id) DO UPDATE SET
+                    description = COALESCE(excluded.description, jobs.description),
                     client_country = COALESCE(excluded.client_country, jobs.client_country),
                     skills = COALESCE(excluded.skills, jobs.skills),
                     status = excluded.status,
@@ -158,14 +202,17 @@ class JobStorage:
                     risk_flags = excluded.risk_flags,
                     proposal_en = excluded.proposal_en,
                     proposal_zh = excluded.proposal_zh,
+                    proposal_skill = excluded.proposal_skill,
+                    published_at = COALESCE(excluded.published_at, jobs.published_at),
                     notified_at = COALESCE(excluded.notified_at, jobs.notified_at)
                 """,
                 (
                     job.platform,
                     job.external_id,
                     job.title,
+                    job.description or None,
                     job.url,
-                    job.format_budget(),
+                    (budget_text_override or "").strip() or job.format_budget(),
                     job.bid_count,
                     payment_int,
                     job.client_country,
@@ -177,10 +224,17 @@ class JobStorage:
                     risk_json,
                     analysis.proposal_en if analysis else None,
                     analysis.proposal_zh if analysis else None,
+                    (analysis.proposal_skill or None) if analysis else None,
+                    published_iso,
                     now_iso,
                     notified_at,
                 ),
             )
+            row = self._conn.execute(
+                "SELECT id FROM jobs WHERE platform = ? AND external_id = ?",
+                (job.platform, job.external_id),
+            ).fetchone()
+            return int(row["id"]) if row else 0
 
     def get_stats(self) -> dict[str, int]:
         """按状态统计当前数据库中的历史项目数量，便于运行监控。"""
@@ -504,6 +558,537 @@ class JobStorage:
             "top_jobs": top_job_list,
             "top_skills": top_skill_list,
             "top_countries": country_counter.most_common(5),
+        }
+
+    @staticmethod
+    def _serialize_job_row(row: sqlite3.Row) -> dict[str, Any]:
+        """将 SQLite jobs 表记录规范化为前端/API 可直接消费的字典对象。"""
+        item = dict(row)
+        # 反序列化 JSON 字段
+        for json_col in ("skills", "risk_flags"):
+            raw_val = item.get(json_col)
+            if isinstance(raw_val, str) and raw_val.strip():
+                try:
+                    parsed = json.loads(raw_val)
+                    item[json_col] = parsed if isinstance(parsed, list) else []
+                except json.JSONDecodeError:
+                    item[json_col] = []
+            else:
+                item[json_col] = []
+
+        # 规范化布尔与默认值
+        pay_val = item.get("payment_verified")
+        item["payment_verified"] = None if pay_val is None else bool(pay_val)
+        item["bid_status"] = (item.get("bid_status") or "new").strip() or "new"
+        item["proposal_translation"] = item.get("proposal_zh") or ""
+        return item
+
+    def list_jobs(
+        self,
+        page: int = 1,
+        page_size: int = 20,
+        tab: Optional[str] = None,
+        platform: Optional[str] = None,
+        status: Optional[str] = None,
+        bid_status: Optional[str] = None,
+        proposal_skill: Optional[str] = None,
+        min_score: Optional[int] = None,
+        query: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        sort_by: str = "score_desc",
+    ) -> dict[str, Any]:
+        """
+        分页查询并多条件筛选项目列表，供 Web/移动端接单工作台使用（支持按东八区自然日区间筛选）。
+        """
+        conditions: list[str] = []
+        params: list[Any] = []
+
+        if tab == "inbox":
+            conditions.append("(status = 'notified' OR match_score >= 70)")
+            conditions.append("COALESCE(bid_status, 'new') = 'new'")
+        elif tab == "notified":
+            conditions.append("status = 'notified'")
+        elif tab == "active_bids":
+            conditions.append("COALESCE(bid_status, 'new') IN ('bid_sent', 'replied', 'interviewing', 'won')")
+
+        if platform:
+            conditions.append("platform = ?")
+            params.append(platform)
+        if status:
+            conditions.append("status = ?")
+            params.append(status)
+        if bid_status:
+            conditions.append("COALESCE(bid_status, 'new') = ?")
+            params.append(bid_status)
+        if proposal_skill:
+            conditions.append("proposal_skill = ?")
+            params.append(proposal_skill)
+        if min_score is not None:
+            conditions.append("match_score >= ?")
+            params.append(min_score)
+        if query and query.strip():
+            like_pattern = f"%{query.strip()}%"
+            conditions.append("(title LIKE ? OR summary_zh LIKE ? OR skills LIKE ? OR client_country LIKE ?)")
+            params.extend([like_pattern, like_pattern, like_pattern, like_pattern])
+        if start_date and start_date.strip():
+            d_start = date.fromisoformat(start_date.strip())
+            start_utc = datetime(d_start.year, d_start.month, d_start.day, 0, 0, 0, tzinfo=UTC_PLUS_8).astimezone(
+                timezone.utc
+            )
+            conditions.append("datetime(created_at) >= datetime(?)")
+            params.append(start_utc.isoformat())
+        if end_date and end_date.strip():
+            d_end = date.fromisoformat(end_date.strip()) + timedelta(days=1)
+            end_utc = datetime(d_end.year, d_end.month, d_end.day, 0, 0, 0, tzinfo=UTC_PLUS_8).astimezone(
+                timezone.utc
+            )
+            conditions.append("datetime(created_at) < datetime(?)")
+            params.append(end_utc.isoformat())
+
+        where_clause = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+        total_row = self._conn.execute(
+            f"SELECT COUNT(*) AS cnt FROM jobs{where_clause}",
+            params,
+        ).fetchone()
+        total = int(total_row["cnt"]) if total_row else 0
+
+        safe_page = max(1, page)
+        safe_size = max(1, min(100, page_size))
+        offset = (safe_page - 1) * safe_size
+
+        clean_sort = (sort_by or "score_desc").strip().lower()
+        if clean_sort == "published_desc":
+            order_clause = (
+                "CASE WHEN published_at IS NULL THEN 1 ELSE 0 END ASC, "
+                "datetime(published_at) DESC, "
+                "datetime(created_at) DESC, "
+                "id DESC"
+            )
+        elif clean_sort == "created_desc":
+            order_clause = "datetime(created_at) DESC, id DESC"
+        else:
+            order_clause = (
+                "COALESCE(match_score, -1) DESC, "
+                "datetime(COALESCE(published_at, created_at)) DESC, "
+                "id DESC"
+            )
+
+        cursor = self._conn.execute(
+            f"""
+            SELECT * FROM jobs{where_clause}
+            ORDER BY {order_clause}
+            LIMIT ? OFFSET ?
+            """,
+            [*params, safe_size, offset],
+        )
+        items = [self._serialize_job_row(row) for row in cursor.fetchall()]
+        return {
+            "items": items,
+            "total": total,
+            "page": safe_page,
+            "page_size": safe_size,
+        }
+
+    def get_job_by_id(self, job_id: int) -> Optional[dict[str, Any]]:
+        """按主键 ID 获取单个项目完整详情及其多 Skill 重写提案历史。"""
+        row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if row is None:
+            return None
+        job_dict = self._serialize_job_row(row)
+        variant_rows = self._conn.execute(
+            """
+            SELECT id, job_id, skill_name, proposal_en, proposal_translation,
+                   translation_language, match_score, created_at
+            FROM proposal_variants
+            WHERE job_id = ?
+            ORDER BY id DESC
+            """,
+            (job_id,),
+        ).fetchall()
+        job_dict["variants"] = [dict(v) for v in variant_rows]
+        return job_dict
+
+    def update_bid_status(
+        self,
+        job_id: int,
+        bid_status: str,
+        bid_amount: Optional[str] = None,
+        bid_notes: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """更新单个项目的投标跟进状态、实际报价与沟通备注。"""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                UPDATE jobs
+                SET bid_status = ?,
+                    bid_amount = COALESCE(?, bid_amount),
+                    bid_notes = COALESCE(?, bid_notes),
+                    bid_updated_at = ?
+                WHERE id = ?
+                """,
+                (bid_status, bid_amount, bid_notes, now_iso, job_id),
+            )
+            if cursor.rowcount == 0:
+                return None
+        return self.get_job_by_id(job_id)
+
+    def save_proposal_variant(
+        self,
+        job_id: int,
+        skill_name: str,
+        proposal_en: str,
+        proposal_translation: str = "",
+        translation_language: str = "中文",
+        match_score: Optional[int] = None,
+        apply_to_job: bool = False,
+    ) -> dict[str, Any]:
+        """保存某个项目的 Skill 重写提案变体，可选同步覆盖为主提案。"""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO proposal_variants (
+                    job_id, skill_name, proposal_en, proposal_translation,
+                    translation_language, match_score, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    skill_name,
+                    proposal_en,
+                    proposal_translation,
+                    translation_language,
+                    match_score,
+                    now_iso,
+                ),
+            )
+            variant_id = cursor.lastrowid
+            if apply_to_job:
+                self._conn.execute(
+                    """
+                    UPDATE jobs
+                    SET proposal_en = ?,
+                        proposal_zh = ?,
+                        proposal_skill = ?
+                    WHERE id = ?
+                    """,
+                    (proposal_en, proposal_translation, skill_name, job_id),
+                )
+        return {
+            "id": variant_id,
+            "job_id": job_id,
+            "skill_name": skill_name,
+            "proposal_en": proposal_en,
+            "proposal_translation": proposal_translation,
+            "translation_language": translation_language,
+            "match_score": match_score,
+            "created_at": now_iso,
+        }
+
+    @staticmethod
+    def _parse_created_at_utc8_date(raw_ts: Any) -> Optional[date]:
+        """将 SQLite 中保存的 ISO 时间戳解析为东八区（UTC+8）自然日 date 对象。"""
+        text = str(raw_ts or "").strip()
+        if not text:
+            return None
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(UTC_PLUS_8).date()
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _compute_kpi_dict(rows: list[dict[str, Any]], today_utc8: date) -> dict[str, Any]:
+        """对给定记录集合计算核心 KPI 指标字典。"""
+        sent_statuses = {"bid_sent", "replied", "interviewing", "won", "lost"}
+        replied_statuses = {"replied", "interviewing", "won"}
+
+        total_jobs = len(rows)
+        today_jobs = 0
+        notified_cnt = 0
+        inbox_pending = 0
+        bid_sent_cnt = 0
+        replied_cnt = 0
+        won_cnt = 0
+
+        for r in rows:
+            status = str(r.get("status") or "unknown")
+            bid_st = str(r.get("bid_status") or "new")
+            score = r.get("match_score")
+            if r.get("_utc8_date") == today_utc8:
+                today_jobs += 1
+            if status == "notified":
+                notified_cnt += 1
+            if (status == "notified" or (score is not None and score >= 70)) and bid_st == "new":
+                inbox_pending += 1
+            if bid_st in sent_statuses:
+                bid_sent_cnt += 1
+            if bid_st in replied_statuses:
+                replied_cnt += 1
+            if bid_st == "won":
+                won_cnt += 1
+
+        return {
+            "total_jobs": total_jobs,
+            "today_jobs": today_jobs,
+            "notified": notified_cnt,
+            "inbox_pending": inbox_pending,
+            "bid_sent": bid_sent_cnt,
+            "replied": replied_cnt,
+            "won": won_cnt,
+            "reply_rate": round(replied_cnt / bid_sent_cnt * 100.0, 1) if bid_sent_cnt else 0.0,
+            "win_rate": round(won_cnt / bid_sent_cnt * 100.0, 1) if bid_sent_cnt else 0.0,
+        }
+
+    def get_analytics_overview(
+        self,
+        range_key: str = "all",
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        sort_by: str = "score_desc",
+    ) -> dict[str, Any]:
+        """
+        按指定时间范围（UTC+8 自然日）汇总接单仪表盘全景数据：
+        - period 元信息
+        - 当前周期 KPI 与上一等长周期 previous_kpi（用于环比对照）
+        - 每日趋势数组 daily_trend（自动补齐 0 值日期）
+        - 转化漏斗、各 Skill A/B 效果对比、平台分布、热门技能与客户地区
+        """
+        all_rows: list[dict[str, Any]] = []
+        for row in self._conn.execute(
+            """
+            SELECT platform, status, match_score, proposal_skill,
+                   COALESCE(bid_status, 'new') AS bid_status,
+                   client_country, skills, created_at
+            FROM jobs
+            """
+        ).fetchall():
+            item = dict(row)
+            item["_utc8_date"] = self._parse_created_at_utc8_date(item.get("created_at"))
+            all_rows.append(item)
+
+        today_utc8 = datetime.now(UTC_PLUS_8).date()
+        clean_range = (range_key or "all").strip().lower()
+        period_start: Optional[date] = None
+        period_end: Optional[date] = None
+        period_label = "全部历史"
+
+        if start_date or end_date:
+            clean_range = "custom"
+            period_start = date.fromisoformat(start_date.strip()) if start_date and start_date.strip() else None
+            period_end = date.fromisoformat(end_date.strip()) if end_date and end_date.strip() else period_start
+            if period_start is None and period_end is not None:
+                period_start = period_end
+            if period_start and period_end and period_start > period_end:
+                period_start, period_end = period_end, period_start
+            if period_start and period_end:
+                period_label = (
+                    period_start.isoformat()
+                    if period_start == period_end
+                    else f"{period_start.isoformat()} ~ {period_end.isoformat()}"
+                )
+        elif clean_range == "today":
+            period_start = period_end = today_utc8
+            period_label = f"今日 ({today_utc8.isoformat()})"
+        elif clean_range == "yesterday":
+            yday = today_utc8 - timedelta(days=1)
+            period_start = period_end = yday
+            period_label = f"昨日 ({yday.isoformat()})"
+        elif clean_range == "7d":
+            period_start = today_utc8 - timedelta(days=6)
+            period_end = today_utc8
+            period_label = "近 7 天"
+        elif clean_range == "30d":
+            period_start = today_utc8 - timedelta(days=29)
+            period_end = today_utc8
+            period_label = "近 30 天"
+        else:
+            clean_range = "all"
+            period_label = "全部历史"
+
+        # 过滤当前周期数据
+        if period_start is not None and period_end is not None:
+            rows = [
+                r
+                for r in all_rows
+                if r["_utc8_date"] is not None and period_start <= r["_utc8_date"] <= period_end
+            ]
+            # 计算上一等长周期 KPI（用于环比）
+            span_days = (period_end - period_start).days + 1
+            prev_end = period_start - timedelta(days=1)
+            prev_start = prev_end - timedelta(days=span_days - 1)
+            prev_rows = [
+                r
+                for r in all_rows
+                if r["_utc8_date"] is not None and prev_start <= r["_utc8_date"] <= prev_end
+            ]
+            previous_kpi: Optional[dict[str, Any]] = self._compute_kpi_dict(prev_rows, today_utc8)
+        else:
+            rows = all_rows
+            previous_kpi = None
+
+        kpi = self._compute_kpi_dict(rows, today_utc8)
+
+        l1_passed = 0
+        platform_counter: Counter[str] = Counter()
+        country_counter: Counter[str] = Counter()
+        skill_counter: Counter[str] = Counter()
+        skill_variants: dict[str, Counter[str]] = {}
+        skill_ab_map: dict[str, dict[str, Any]] = {}
+        daily_buckets: dict[date, dict[str, int]] = {}
+
+        sent_statuses = {"bid_sent", "replied", "interviewing", "won", "lost"}
+        replied_statuses = {"replied", "interviewing", "won"}
+
+        for r in rows:
+            plat = str(r.get("platform") or "unknown")
+            status = str(r.get("status") or "unknown")
+            bid_st = str(r.get("bid_status") or "new")
+            score = r.get("match_score")
+            d_utc8: Optional[date] = r.get("_utc8_date")
+
+            platform_counter[plat] += 1
+            if status not in ("filtered_l1", "dry_run"):
+                l1_passed += 1
+
+            if d_utc8 is not None:
+                day_stat = daily_buckets.setdefault(
+                    d_utc8,
+                    {"total": 0, "notified": 0, "bid_sent": 0, "replied": 0, "won": 0},
+                )
+                day_stat["total"] += 1
+                if status == "notified":
+                    day_stat["notified"] += 1
+                if bid_st in sent_statuses:
+                    day_stat["bid_sent"] += 1
+                if bid_st in replied_statuses:
+                    day_stat["replied"] += 1
+                if bid_st == "won":
+                    day_stat["won"] += 1
+
+            country = (r.get("client_country") or "").strip()
+            if country:
+                country_counter[country] += 1
+
+            if score is not None:
+                p_skill = (r.get("proposal_skill") or "").strip() or "未标注(历史)"
+                bucket = skill_ab_map.setdefault(
+                    p_skill,
+                    {
+                        "skill_name": p_skill,
+                        "generated": 0,
+                        "score_sum": 0,
+                        "bid_sent": 0,
+                        "replied": 0,
+                        "won": 0,
+                    },
+                )
+                bucket["generated"] += 1
+                bucket["score_sum"] += int(score)
+                if bid_st in sent_statuses:
+                    bucket["bid_sent"] += 1
+                if bid_st in replied_statuses:
+                    bucket["replied"] += 1
+                if bid_st == "won":
+                    bucket["won"] += 1
+
+            raw_skills = r.get("skills")
+            if raw_skills:
+                try:
+                    parsed = json.loads(raw_skills)
+                except (TypeError, json.JSONDecodeError):
+                    parsed = []
+                if isinstance(parsed, list):
+                    seen: set[str] = set()
+                    for sk in parsed:
+                        if not isinstance(sk, str) or not sk.strip():
+                            continue
+                        sk_clean = sk.strip()
+                        norm = sk_clean.lower()
+                        if norm not in seen:
+                            seen.add(norm)
+                            skill_counter[norm] += 1
+                            skill_variants.setdefault(norm, Counter())[sk_clean] += 1
+
+        # 组装连续的每日趋势数据（自动补齐中间 0 值日期，最多展示最近 60 天避免过长）
+        daily_trend: list[dict[str, Any]] = []
+        trend_start = period_start
+        trend_end = period_end
+        if trend_start is None or trend_end is None:
+            if daily_buckets:
+                trend_end = max(daily_buckets.keys())
+                earliest = min(daily_buckets.keys())
+                trend_start = max(earliest, trend_end - timedelta(days=29))
+            else:
+                trend_end = today_utc8
+                trend_start = today_utc8 - timedelta(days=6)
+        elif (trend_end - trend_start).days > 59:
+            trend_start = trend_end - timedelta(days=59)
+
+        cur_d = trend_start
+        while cur_d <= trend_end:
+            st = daily_buckets.get(cur_d) or {
+                "total": 0,
+                "notified": 0,
+                "bid_sent": 0,
+                "replied": 0,
+                "won": 0,
+            }
+            daily_trend.append({"date": cur_d.isoformat(), **st})
+            cur_d += timedelta(days=1)
+
+        skill_comparison: list[dict[str, Any]] = []
+        for bucket in skill_ab_map.values():
+            gen = bucket["generated"]
+            sent = bucket["bid_sent"]
+            rep = bucket["replied"]
+            won = bucket["won"]
+            skill_comparison.append(
+                {
+                    "skill_name": bucket["skill_name"],
+                    "generated": gen,
+                    "avg_score": round(bucket["score_sum"] / gen, 1) if gen else 0.0,
+                    "bid_sent": sent,
+                    "replied": rep,
+                    "won": won,
+                    "reply_rate": round(rep / sent * 100.0, 1) if sent else 0.0,
+                    "win_rate": round(won / sent * 100.0, 1) if sent else 0.0,
+                }
+            )
+        skill_comparison.sort(key=lambda x: (-x["reply_rate"], -x["generated"], x["skill_name"]))
+
+        top_skills = [
+            {"name": skill_variants[norm].most_common(1)[0][0], "count": cnt}
+            for norm, cnt in sorted(skill_counter.items(), key=lambda kv: (-kv[1], kv[0]))[:15]
+        ]
+        top_countries = [{"name": name, "count": cnt} for name, cnt in country_counter.most_common(8)]
+
+        return {
+            "period": {
+                "range": clean_range,
+                "start_date": period_start.isoformat() if period_start else None,
+                "end_date": period_end.isoformat() if period_end else None,
+                "label": period_label,
+            },
+            "kpi": kpi,
+            "previous_kpi": previous_kpi,
+            "daily_trend": daily_trend,
+            "funnel": [
+                {"stage": "采集总量", "count": kpi["total_jobs"]},
+                {"stage": "L1 通过", "count": l1_passed},
+                {"stage": "AI 推荐推送", "count": kpi["notified"]},
+                {"stage": "已投递", "count": kpi["bid_sent"]},
+                {"stage": "客户回复", "count": kpi["replied"]},
+                {"stage": "成功中标", "count": kpi["won"]},
+            ],
+            "skill_comparison": skill_comparison,
+            "by_platform": dict(platform_counter.most_common()),
+            "top_skills": top_skills,
+            "top_countries": top_countries,
         }
 
     def close(self) -> None:

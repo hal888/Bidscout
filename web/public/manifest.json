@@ -1,0 +1,10 @@
+{
+  "name": "BidScout 接单雷达",
+  "short_name": "BidScout",
+  "description": "多平台海外接单监控、AI 提案工作台与多 Skill 转化分析",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#0f172a"
+}
+

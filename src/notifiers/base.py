@@ -74,7 +74,18 @@ def format_markdown_message(job: JobItem, analysis: Optional[AIAnalysisResult]) 
         lines.append(f"\n**📝 中文摘要**：\n{analysis.summary_zh}")
         if analysis.risk_flags:
             lines.append(f"\n**⚠️ 风险提示**：{'；'.join(analysis.risk_flags)}")
-        lines.append(f"\n**✉️ 英文提案草稿（可直接复制微调）**：\n```\n{analysis.proposal_en}\n```")
+        skill_suffix = (
+            f" | Skill: {analysis.proposal_skill.strip()}"
+            if analysis.proposal_skill.strip()
+            else ""
+        )
+        lines.append(
+            f"\n**✉️ 英文提案草稿（可直接复制微调{skill_suffix}）**：\n```\n{analysis.proposal_en}\n```"
+        )
+        translation_text = analysis.proposal_translation.strip()
+        if translation_text:
+            lang_label = analysis.proposal_translation_language.strip() or "中文"
+            lines.append(f"\n**🌐 提案翻译（{lang_label}）**：\n{translation_text}")
     else:
         preview = (job.description or "无详细描述")[:350]
         lines.append(f"\n**📝 需求摘录**：\n{preview}")

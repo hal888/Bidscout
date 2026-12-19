@@ -33,6 +33,7 @@ class FreelancerApiSource(BaseSource):
         """
         self.config = config
         self.oauth_token = oauth_token
+        self._warned_missing_owner = False
 
     @property
     def name(self) -> str:
@@ -92,6 +93,8 @@ class FreelancerApiSource(BaseSource):
             ("job_details", "true"),
             ("user_details", "true"),
             ("user_status", "true"),
+            ("user_country_details", "true"),
+            ("location_details", "true"),
             # 按发布时间降序拉取最新项目；切勿传 reverse_sort="false"（Freelancer 服务端会将非空字符串视为真值而反序返回旧单）
             ("sort_field", "submitdate"),
         ]
@@ -126,12 +129,62 @@ class FreelancerApiSource(BaseSource):
         projects = result.get("projects") or []
         users_map: dict[str, Any] = result.get("users") or {}
 
+        # 若返回了项目但 users 为空且 owner_id 全部缺失，仅首次提示一次避免刷屏
+        if (
+            not self._warned_missing_owner
+            and projects
+            and not users_map
+            and all(proj.get("owner_id") is None for proj in projects)
+        ):
+            self._warned_missing_owner = True
+            logger.info(
+                "[FreelancerAPI] 本批次接口未返回雇主信息 (users={} 且 owner_id=None)，"
+                "说明 Freelancer 当前 API 权限/隐私策略对普通 Token 隐藏了雇主国家与付款验证状态（非本地报错）。"
+            )
+
         jobs: list[JobItem] = []
         for proj in projects:
             job = self._parse_project(proj, users_map)
             if job:
                 jobs.append(job)
         return jobs
+
+    @staticmethod
+    def _extract_country_from_location(loc: Any) -> str | None:
+        """从 Freelancer location 字典中优先提取国家全称，缺失时回退国家代码。"""
+        if not isinstance(loc, dict):
+            return None
+        country = loc.get("country")
+        if isinstance(country, dict):
+            name = (country.get("name") or "").strip()
+            if name:
+                return name
+            code = (country.get("code") or "").strip().upper()
+            if code:
+                return code
+        elif isinstance(country, str) and country.strip():
+            return country.strip()
+        return None
+
+    @classmethod
+    def _extract_client_country(cls, proj: dict[str, Any], owner_info: dict[str, Any]) -> str | None:
+        """
+        多路径提取雇主所在国家：
+        1. 优先读取关联雇主对象 users[owner_id].location.country（name / code）；
+        2. 其次读取 owner_info.country 或 proj.owner_info.location.country；
+        3. 最后兜底读取项目自身的 location / true_location。
+        """
+        candidates = [
+            cls._extract_country_from_location(owner_info.get("location")),
+            cls._extract_country_from_location({"country": owner_info.get("country")}),
+            cls._extract_country_from_location((proj.get("owner_info") or {}).get("location")),
+            cls._extract_country_from_location(proj.get("location")),
+            cls._extract_country_from_location(proj.get("true_location")),
+        ]
+        for value in candidates:
+            if value:
+                return value
+        return None
 
     def _parse_project(self, proj: dict[str, Any], users_map: dict[str, Any]) -> JobItem | None:
         """
@@ -172,7 +225,7 @@ class FreelancerApiSource(BaseSource):
         owner_info = users_map.get(owner_id) or {}
         owner_status = owner_info.get("status") or {}
         payment_verified = owner_status.get("payment_verified")
-        client_country = ((owner_info.get("location") or {}).get("country") or {}).get("name")
+        client_country = self._extract_client_country(proj, owner_info)
 
         # 解析发布时间戳（秒）
         time_submitted = proj.get("time_submitted")

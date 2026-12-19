@@ -7,6 +7,8 @@
 scheduler:
   freelancer_interval_minutes: 2   # Freelancer 官方 API 轮询间隔（分钟）
   email_interval_minutes: 1        # 邮箱 IMAP 轮询间隔（分钟）
+  eleduck_interval_minutes: 5      # 电鸭社区 API 轮询间隔（分钟）
+  v2ex_interval_minutes: 5         # V2EX API 轮询间隔（分钟）
 
 # 数据源配置
 sources:
@@ -39,6 +41,23 @@ sources:
       - "upwork.com"
       - "freelancer.com"
       - "eleduck.com"
+
+  # 电鸭社区（eleduck.com）公开 JSON API（远程招聘/兼职外包）
+  eleduck:
+    enabled: false                 # 按需改为 true 开启电鸭社区自动采集
+    category: 5                    # 5 为招聘与外包板块
+    pages: 1                       # 每轮拉取页数（每页 25 条）
+    fetch_detail: true             # 是否拉取帖子详情获取完整需求正文
+    only_open: true                # 自动跳过已关闭/已删除帖子
+    include_tags: []               # 可选标签过滤（如 ["兼职远程", "外包"]），留空不过滤
+
+  # V2EX（v2ex.com）公开 JSON API（远程工作 / 酷工作节点）
+  v2ex:
+    enabled: false                 # 按需改为 true 开启 V2EX 自动采集
+    nodes:
+      - "remote"                   # 远程工作节点
+      - "jobs"                     # 酷工作节点
+    only_remote_or_freelance: true # jobs 节点仅保留含远程/兼职/外包/接单关键词的帖子
 
 # L1 本地硬规则过滤（在调用大模型前先过滤，节省 API 成本）
 filters:
@@ -93,7 +112,16 @@ filters:
 ai:
   enabled: true                    # 是否启用 AI 精筛与提案草稿生成
   min_push_score: 75               # 触发即时推送的最低匹配分（0-100）
-  max_proposal_chars: 900          # 英文提案最大字符数（自动避免超限）
+  max_proposal_chars: 1200         # 英文提案建议最大字符数（软约束，不会硬截断）
+  proposal_translation_language: "中文"  # 提案译文目标语言（如 "中文"、"繁體中文"、"日本語"、"English"；留空不翻译）
+  # 竞标文案 Skill 选择（可随时切换对比不同 Skill 的提案质量与回复率）：
+  #   - "bid-proposal"                  : 默认内置综合五步法
+  #   - "upwork-proposal-writing-skill" : 痛点切入 + 内行技术细节 + 低门槛去风险（fahadqaseem 风格）
+  #   - "upwork-proposal-generator"     : 需求门禁 + 证据取证 + Writer/Judge 自检闭环（bilaltahseen 风格）
+  #   - "upwork-skills"                 : Top Rated Plus 五步法 + 投标性价比风控（abullaisi 风格）
+  # 也支持直接填写自定义 SKILL.md 文件路径
+  proposal_skill: "bid-proposal"
+  skills_dir: ".agents/skills"
   temperature: 0.3                 # 较低温度保证评分稳定、提案克制专业
   profile_path: "config/profile.md"
 

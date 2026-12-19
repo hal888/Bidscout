@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>BidScout 接单剪藏助手</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="container">
+      <header class="header">
+        <div class="brand">
+          <span class="logo">🎯</span>
+          <div>
+            <div class="title">BidScout 剪藏助手</div>
+            <div class="subtitle">一键导入当前页面并生成提案</div>
+          </div>
+        </div>
+        <button id="toggleSettingsBtn" class="icon-btn" title="服务地址与密钥设置">⚙️</button>
+      </header>
+
+      <!-- 可折叠服务地址配置 -->
+      <section id="settingsPanel" class="card hidden">
+        <div class="field">
+          <label for="serverUrlInput">BidScout 本地服务地址</label>
+          <input id="serverUrlInput" type="url" placeholder="http://127.0.0.1:8080" />
+        </div>
+        <div class="field">
+          <label for="apiKeyInput">API Key（可选，若设置了 BIDSCOUT_API_KEY）</label>
+          <input id="apiKeyInput" type="password" placeholder="本地免登模式可留空" />
+        </div>
+        <button id="saveSettingsBtn" class="btn btn-secondary btn-sm">保存设置</button>
+      </section>
+
+      <!-- 当前页面信息预览 -->
+      <section class="card">
+        <div class="meta-row">
+          <span id="platformBadge" class="badge">检测中...</span>
+          <span id="charCount" class="muted">0 字</span>
+        </div>
+        <div id="pageTitle" class="page-title">正在读取当前标签页...</div>
+        <div id="pageUrl" class="page-url"></div>
+
+        <div class="row-controls">
+          <div class="field grow">
+            <label for="skillSelect">竞标提案 Skill</label>
+            <select id="skillSelect">
+              <option value="">使用服务端默认 Skill</option>
+            </select>
+          </div>
+          <label class="checkbox-inline">
+            <input id="runAiCheckbox" type="checkbox" checked />
+            <span>AI 打分并生成提案</span>
+          </label>
+        </div>
+
+        <button id="clipBtn" class="btn btn-primary" disabled>
+          ⚡ 一键导入并生成提案
+        </button>
+      </section>
+
+      <!-- 状态与错误提示 -->
+      <div id="statusBox" class="status hidden"></div>
+
+      <!-- 导入成功结果区 -->
+      <section id="resultPanel" class="card hidden">
+        <div class="result-header">
+          <span id="resultScore" class="score-badge">AI -- 分</span>
+          <span id="resultSkill" class="badge badge-indigo">Skill</span>
+          <a id="openDashboardLink" class="link" target="_blank" rel="noreferrer">打开工作台 →</a>
+        </div>
+
+        <div id="resultSummary" class="summary"></div>
+
+        <div class="proposal-header">
+          <span class="label">✉️ 英文提案草稿</span>
+          <button id="copyProposalBtn" class="btn btn-copy">📋 一键复制</button>
+        </div>
+        <textarea id="resultProposal" rows="7"></textarea>
+
+        <div id="translationBlock" class="hidden">
+          <div class="label" style="margin-top: 8px;">🌐 提案译文对照</div>
+          <div id="resultTranslation" class="translation"></div>
+        </div>
+      </section>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
+

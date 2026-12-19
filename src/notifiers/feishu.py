@@ -199,17 +199,37 @@ class FeishuNotifier(BaseNotifier):
                 }
             )
 
-            # 补充英文提案草稿（独立区块，便于在飞书手机端/桌面端直接复制）
+            # 补充英文提案草稿（独立区块，便于在飞书手机端/桌面端直接复制，并标注所用 Skill 方便对比）
+            skill_suffix = (
+                f" | Skill: {analysis.proposal_skill.strip()}"
+                if analysis.proposal_skill.strip()
+                else ""
+            )
             elements.append({"tag": "hr"})
             elements.append(
                 {
                     "tag": "div",
                     "text": {
                         "tag": "lark_md",
-                        "content": f"**✉️ 英文提案草稿（可直接复制微调）**\n{analysis.proposal_en}",
+                        "content": f"**✉️ 英文提案草稿（可直接复制微调{skill_suffix}）**\n{analysis.proposal_en}",
                     },
                 }
             )
+
+            # 若存在提案译文，独立区块展示对应语言的完整翻译，便于快速核对内容
+            translation_text = analysis.proposal_translation.strip()
+            if translation_text:
+                lang_label = analysis.proposal_translation_language.strip() or "中文"
+                elements.append({"tag": "hr"})
+                elements.append(
+                    {
+                        "tag": "div",
+                        "text": {
+                            "tag": "lark_md",
+                            "content": f"**🌐 提案翻译（{lang_label}）**\n{translation_text}",
+                        },
+                    }
+                )
         else:
             # 降级模式：无 AI 分析时展示原始需求摘录
             preview = (job.description or "无详细描述")[:350]

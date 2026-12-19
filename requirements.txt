@@ -18,5 +18,9 @@ beautifulsoup4>=4.12.3
 # 日志管理
 loguru>=0.7.2
 
+# Web API 服务（前后端解耦 /api/v1 接口，支持 Web 与未来多端）
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+
 # 单元测试
 pytest>=8.2.0

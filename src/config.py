@@ -21,6 +21,8 @@ class SchedulerConfig(BaseModel):
 
     freelancer_interval_minutes: int = Field(default=2, ge=1, description="Freelancer API 轮询间隔（分钟）")
     email_interval_minutes: int = Field(default=1, ge=1, description="邮箱 IMAP 轮询间隔（分钟）")
+    eleduck_interval_minutes: int = Field(default=5, ge=1, description="电鸭社区 API 轮询间隔（分钟）")
+    v2ex_interval_minutes: int = Field(default=5, ge=1, description="V2EX API 轮询间隔（分钟）")
 
 
 class FreelancerSourceConfig(BaseModel):
@@ -45,11 +47,41 @@ class EmailImapSourceConfig(BaseModel):
     sender_whitelist: list[str] = Field(default_factory=list, description="允许解析的发件人域名/地址白名单")
 
 
+class EleduckSourceConfig(BaseModel):
+    """电鸭社区（eleduck.com）公开 JSON API 数据源配置。"""
+
+    enabled: bool = Field(default=False, description="是否启用电鸭社区公开 API 采集")
+    category: int = Field(default=5, ge=1, description="板块分类 ID（5 为招聘与外包）")
+    pages: int = Field(default=1, ge=1, le=5, description="每轮拉取页数（每页约 25 条）")
+    fetch_detail: bool = Field(default=True, description="是否拉取帖子详情获取完整需求正文")
+    only_open: bool = Field(default=True, description="是否自动跳过已关闭/已删除帖子")
+    include_tags: list[str] = Field(
+        default_factory=list,
+        description="可选标签过滤（如 ['兼职远程', '外包', '开发']，留空不过滤）",
+    )
+
+
+class V2exSourceConfig(BaseModel):
+    """V2EX（v2ex.com）公开 JSON API 数据源配置。"""
+
+    enabled: bool = Field(default=False, description="是否启用 V2EX 公开 JSON API 采集")
+    nodes: list[str] = Field(
+        default_factory=lambda: ["remote", "jobs"],
+        description="监控的 V2EX 节点名称列表（如 remote 远程工作 / jobs 酷工作）",
+    )
+    only_remote_or_freelance: bool = Field(
+        default=False,
+        description="是否仅保留包含远程/外包/兼职/接单等关键词的帖子（过滤纯坐班全职）",
+    )
+
+
 class SourcesConfig(BaseModel):
     """所有数据源配置集合。"""
 
     freelancer: FreelancerSourceConfig = Field(default_factory=FreelancerSourceConfig)
     email_imap: EmailImapSourceConfig = Field(default_factory=EmailImapSourceConfig)
+    eleduck: EleduckSourceConfig = Field(default_factory=EleduckSourceConfig)
+    v2ex: V2exSourceConfig = Field(default_factory=V2exSourceConfig)
 
 
 class FilterConfig(BaseModel):
@@ -68,7 +100,27 @@ class AIConfig(BaseModel):
 
     enabled: bool = Field(default=True, description="是否启用 AI 精筛与提案草稿生成")
     min_push_score: int = Field(default=75, ge=0, le=100, description="触发手机推送的最低匹配分")
-    max_proposal_chars: int = Field(default=900, ge=200, le=2000, description="英文提案最大字符数")
+    max_proposal_chars: int = Field(
+        default=1200,
+        ge=200,
+        le=5000,
+        description="英文提案建议最大字符数（作为 Prompt 长度引导，后处理不做省略号硬截断）",
+    )
+    proposal_translation_language: str = Field(
+        default="中文",
+        description="提案译文的目标语言（如 '中文'、'繁體中文'、'日本語'、'한국어'；留空表示不输出译文）",
+    )
+    proposal_skill: str = Field(
+        default="bid-proposal",
+        description=(
+            "用于生成竞标提案的 Skill 名称或 SKILL.md 文件路径"
+            "（内置可选: bid-proposal / upwork-proposal-writing-skill / upwork-proposal-generator / upwork-skills）"
+        ),
+    )
+    skills_dir: str = Field(
+        default=".agents/skills",
+        description="本地竞标 Skill 存放根目录（按 <skills_dir>/<proposal_skill>/SKILL.md 查找）",
+    )
     temperature: float = Field(default=0.3, ge=0.0, le=1.5, description="大模型采样温度")
     profile_path: str = Field(default="config/profile.md", description="个人能力画像文件路径")
 

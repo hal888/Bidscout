@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "BidScout 接单剪藏助手",
+  "version": "1.0.0",
+  "description": "一键将当前浏览的 Upwork / 猿急送 / Freelancer / 电鸭项目发送到本地 BidScout，自动 AI 打分并生成完整英文提案与译文。",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "https://*/*",
+    "http://*/*"
+  ],
+  "action": {
+    "default_title": "剪藏当前项目到 BidScout",
+    "default_popup": "popup.html"
+  }
+}
+
