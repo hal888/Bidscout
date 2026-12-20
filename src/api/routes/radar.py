@@ -48,6 +48,12 @@ def get_radar_status(runtime: AppRuntime = Depends(get_runtime)) -> RadarStatusR
         enabled_sources.append("eleduck_api")
     if cfg.sources.v2ex.enabled:
         enabled_sources.append("v2ex_api")
+    if cfg.sources.hackernews.enabled:
+        enabled_sources.append("hackernews_api")
+    if cfg.sources.reddit.enabled:
+        enabled_sources.append("reddit_rss")
+    if cfg.sources.github_issues.enabled:
+        enabled_sources.append("github_issues_api")
 
     enabled_notifiers: list[str] = []
     if cfg.notifiers.feishu_enabled:
@@ -128,7 +134,11 @@ def trigger_radar_run_once(
         )
 
     rule_filter = RuleFilter(cfg.filters)
-    analyzer = AIJobAnalyzer(cfg.ai, cfg.secrets) if cfg.ai.enabled else None
+    analyzer = (
+        AIJobAnalyzer(cfg.ai, cfg.secrets, usage_recorder=runtime.storage.record_ai_usage)
+        if cfg.ai.enabled
+        else None
+    )
     notifiers = build_notifiers(cfg)
     pipeline = RadarPipeline(
         config=cfg,

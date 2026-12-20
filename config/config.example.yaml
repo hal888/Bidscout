@@ -9,6 +9,9 @@ scheduler:
   email_interval_minutes: 1        # 邮箱 IMAP 轮询间隔（分钟）
   eleduck_interval_minutes: 5      # 电鸭社区 API 轮询间隔（分钟）
   v2ex_interval_minutes: 5         # V2EX API 轮询间隔（分钟）
+  hn_interval_minutes: 60          # Hacker News 月度自由职业帖轮询间隔（分钟）
+  reddit_interval_minutes: 10      # Reddit 需求信号板块轮询间隔（分钟）
+  github_issues_interval_minutes: 30 # GitHub Issues 定制需求雷达轮询间隔（分钟）
 
 # 数据源配置
 sources:
@@ -58,6 +61,73 @@ sources:
       - "remote"                   # 远程工作节点
       - "jobs"                     # 酷工作节点
     only_remote_or_freelance: true # jobs 节点仅保留含远程/兼职/外包/接单关键词的帖子
+
+  # Hacker News（Algolia 官方公开 API）月度自由职业发单帖
+  hackernews:
+    enabled: false                 # 按需改为 true 开启主动拓客信号采集
+    limit_per_story: 40
+    only_seeking_freelancer: true  # 仅保留 SEEKING FREELANCER 发单评论
+
+  # Reddit（官方公开 Atom RSS）明牌发单区 + 隐性痛点区
+  reddit:
+    enabled: false                 # 按需改为 true 开启主动拓客信号采集
+    hiring_subreddits:
+      - "forhire"
+      - "hiring"
+      - "freelance_forhire"
+    pain_subreddits:
+      - "shopify"
+      - "automation"
+      - "SaaS"
+      - "smallbusiness"
+    pain_keywords:
+      - "looking for"
+      - "hire"
+      - "need help"
+      - "automate"
+      - "automation"
+      - "sync"
+      - "slow"
+      - "consultant"
+      - "budget"
+      - "quote"
+      - "developer"
+      - "api"
+
+  # GitHub Issues 开源生态定制/二开 + 全网悬赏 Bounty 双模式雷达（官方 REST Search API，零 Key 可用）
+  github_issues:
+    enabled: false                 # 按需改为 true 开启 GitHub Issues 主动拓客
+    enable_global_bounty: true     # 全网悬赏模式：搜索带 bounty 标签且无人认领的现金悬赏 Issue
+    bounty_labels:
+      - "bounty"
+    bounty_tech_keywords:
+      - "python"
+      - "typescript"
+      - "react"
+      - "node"
+      - "java"
+      - "go"
+      - "sql"
+      - "api"
+      - "ai"
+      - "llm"
+    only_unassigned: true          # 强制 no:assignee 过滤已被认领的 Issue
+    max_comments: 12               # 过滤评论数超过上限的高竞争扎堆帖（0 不限）
+    repos:
+      - "langgenius/dify"
+      - "apache/superset"
+    keywords:
+      - "二开"
+      - "私有化"
+      - "定制"
+      - "商业"
+      - "consultant"
+      - "paid support"
+      - "hire"
+      - "freelancer"
+      - "enterprise"
+    lookback_days: 7               # 仅扫描最近 N 天内新创建的 Open Issues
+    limit_per_repo: 20             # 单仓库每轮拉取上限
 
 # L1 本地硬规则过滤（在调用大模型前先过滤，节省 API 成本）
 filters:
@@ -121,6 +191,14 @@ ai:
   #   - "upwork-skills"                 : Top Rated Plus 五步法 + 投标性价比风控（abullaisi 风格）
   # 也支持直接填写自定义 SKILL.md 文件路径
   proposal_skill: "bid-proposal"
+  # 分平台专属 Skill 路由（未配置或留空的平台自动跟随上面的全局默认 proposal_skill）
+  platform_skills:
+    freelancer: "bid-proposal"
+    upwork: "upwork-skills"
+    reddit: "community-outreach"
+    hackernews: "community-outreach"
+    github_issues: "community-outreach"
+    xiaohongshu: "community-outreach"
   skills_dir: ".agents/skills"
   temperature: 0.3                 # 较低温度保证评分稳定、提案克制专业
   profile_path: "config/profile.md"

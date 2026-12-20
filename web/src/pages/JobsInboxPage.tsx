@@ -30,6 +30,7 @@ interface JobsInboxPageProps {
 
 const TABS = [
   { key: 'inbox', label: '🔥 待处理高分单' },
+  { key: 'proactive', label: '💡 主动拓客信号' },
   { key: 'notified', label: '已推送' },
   { key: 'active_bids', label: '已投递跟进' },
   { key: 'all', label: '全部项目' },
@@ -126,6 +127,11 @@ export const JobsInboxPage: React.FC<JobsInboxPageProps> = ({
               <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-slate-100 text-slate-600">
                 {job.platform}
               </span>
+              {job.signal_type && job.signal_type !== 'job_board' && (
+                <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-amber-50 text-amber-700 border border-amber-200">
+                  {job.signal_type === 'implicit_pain' ? '💡 痛点信号' : '💡 社区直招'}
+                </span>
+              )}
               <span
                 className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${bidMeta.badgeClass}`}
               >
@@ -247,6 +253,12 @@ export const JobsInboxPage: React.FC<JobsInboxPageProps> = ({
             type="button"
             onClick={() => {
               setTab(t.key);
+              if (
+                t.key !== 'proactive' &&
+                ['reddit', 'hackernews', 'github_issues', 'xiaohongshu'].includes(platform)
+              ) {
+                setPlatform('');
+              }
               setPage(1);
             }}
             className={`px-3.5 py-1.5 rounded-xl text-xs sm:text-sm font-medium shrink-0 transition-colors cursor-pointer ${
@@ -259,6 +271,46 @@ export const JobsInboxPage: React.FC<JobsInboxPageProps> = ({
           </button>
         ))}
       </div>
+
+      {/* 主动拓客信号独立视角引导与渠道快捷切换 */}
+      {tab === 'proactive' && (
+        <div className="rounded-2xl bg-amber-50/80 border border-amber-200/80 px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+          <div className="space-y-0.5">
+            <div className="text-xs font-semibold text-amber-900 flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-amber-600" />
+              主动拓客信号独立视角（自动路由 community-outreach 破冰文案）
+            </div>
+            <p className="text-[11px] text-amber-800/80">
+              覆盖社区明牌直招与隐性痛点求助：建议先在评论区给出免费排查方向建立信任，再轻私信转化。
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+            {[
+              { key: '', label: '全部渠道' },
+              { key: 'reddit', label: 'Reddit' },
+              { key: 'hackernews', label: 'Hacker News' },
+              { key: 'github_issues', label: 'GitHub Issues' },
+              { key: 'xiaohongshu', label: '小红书' },
+            ].map((ch) => (
+              <button
+                key={ch.key || 'all'}
+                type="button"
+                onClick={() => {
+                  setPlatform(ch.key);
+                  setPage(1);
+                }}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+                  platform === ch.key
+                    ? 'bg-amber-600 text-white shadow-2xs'
+                    : 'bg-white text-amber-900 border border-amber-200 hover:bg-amber-100/70'
+                }`}
+              >
+                {ch.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* 搜索与筛选栏 */}
       <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
@@ -290,6 +342,10 @@ export const JobsInboxPage: React.FC<JobsInboxPageProps> = ({
           <option value="yuanjisong">猿急送</option>
           <option value="eleduck">电鸭社区</option>
           <option value="v2ex">V2EX</option>
+          <option value="hackernews">Hacker News</option>
+          <option value="reddit">Reddit</option>
+          <option value="github_issues">GitHub Issues</option>
+          <option value="xiaohongshu">小红书</option>
         </select>
         <select
           value={skillFilter}

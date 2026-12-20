@@ -275,7 +275,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ availableSkills }) =
           </label>
 
           <label className="space-y-1.5">
-            <span className="text-xs font-medium text-slate-600">默认竞标 Skill</span>
+            <span className="text-xs font-medium text-slate-600">全局默认竞标 Skill</span>
             <select
               value={draft.ai.proposal_skill}
               onChange={(e) =>
@@ -293,6 +293,65 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ availableSkills }) =
               ))}
             </select>
           </label>
+        </div>
+
+        {/* 分平台专属 Skill 路由配置 */}
+        <div className="pt-3 border-t border-slate-100 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-1">
+            <span className="text-xs font-semibold text-slate-700">
+              分平台专属 Skill 路由（不同平台可使用不同文案策略）
+            </span>
+            <span className="text-[11px] text-slate-400">
+              选择「跟随全局默认」时自动使用上方默认 Skill（Upwork 邮件自动复用 Upwork 配置）
+            </span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {[
+              { key: 'freelancer', label: 'Freelancer.com' },
+              { key: 'upwork', label: 'Upwork（含邮件/导入）' },
+              { key: 'eleduck', label: '电鸭社区' },
+              { key: 'v2ex', label: 'V2EX' },
+              { key: 'yuanjisong', label: '猿急送' },
+              { key: 'reddit', label: 'Reddit（主动拓客）' },
+              { key: 'hackernews', label: 'Hacker News（主动拓客）' },
+              { key: 'github_issues', label: 'GitHub Issues（主动拓客）' },
+              { key: 'xiaohongshu', label: '小红书（中文破冰）' },
+            ].map((plat) => {
+              const currentMap = draft.ai.platform_skills || {};
+              const val = currentMap[plat.key] || '';
+              return (
+                <label
+                  key={plat.key}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/50 px-3 py-2"
+                >
+                  <span className="text-xs font-medium text-slate-700 truncate">{plat.label}</span>
+                  <select
+                    value={val}
+                    onChange={(e) => {
+                      const nextMap = { ...currentMap };
+                      if (e.target.value) {
+                        nextMap[plat.key] = e.target.value;
+                      } else {
+                        delete nextMap[plat.key];
+                      }
+                      setDraft({
+                        ...draft,
+                        ai: { ...draft.ai, platform_skills: nextMap },
+                      });
+                    }}
+                    className="text-xs px-2 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 max-w-[175px]"
+                  >
+                    <option value="">跟随全局默认</option>
+                    {availableSkills.map((sk) => (
+                      <option key={sk} value={sk}>
+                        {sk}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              );
+            })}
+          </div>
         </div>
       </section>
 
@@ -870,6 +929,387 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ availableSkills }) =
                   className="w-3.5 h-3.5 accent-indigo-600"
                 />
                 <span className="text-[11px] text-slate-600">仅看远程/兼职外包</span>
+              </label>
+            </div>
+          </div>
+
+          {/* Hacker News 自由职业雷达 */}
+          <div
+            className={`rounded-xl border p-4 space-y-3 transition-colors ${
+              draft.sources.hackernews?.enabled
+                ? 'border-indigo-300 bg-indigo-50/20'
+                : 'border-slate-200 bg-slate-50/40'
+            }`}
+          >
+            <label className="flex items-start justify-between gap-2 cursor-pointer">
+              <div>
+                <div className="text-xs font-semibold text-slate-900">Hacker News（主动拓客）</div>
+                <div className="text-[11px] mt-0.5 text-emerald-600">
+                  Algolia 官方免费 API · 欧美初创直招
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={draft.sources.hackernews?.enabled ?? false}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    sources: {
+                      ...draft.sources,
+                      hackernews: { ...draft.sources.hackernews, enabled: e.target.checked },
+                    },
+                  })
+                }
+                className="w-4 h-4 mt-0.5 accent-indigo-600"
+              />
+            </label>
+
+            <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-200/70">
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-500">轮询间隔（分）</span>
+                <input
+                  type="number"
+                  min={5}
+                  disabled={!draft.sources.hackernews?.enabled}
+                  value={draft.scheduler.hn_interval_minutes ?? 60}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      scheduler: {
+                        ...draft.scheduler,
+                        hn_interval_minutes: Math.max(5, Number(e.target.value) || 60),
+                      },
+                    })
+                  }
+                  className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white disabled:opacity-50"
+                />
+              </label>
+              <label className="flex items-center gap-1.5 pt-5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!draft.sources.hackernews?.enabled}
+                  checked={draft.sources.hackernews?.only_seeking_freelancer ?? true}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      sources: {
+                        ...draft.sources,
+                        hackernews: {
+                          ...draft.sources.hackernews,
+                          only_seeking_freelancer: e.target.checked,
+                        },
+                      },
+                    })
+                  }
+                  className="w-3.5 h-3.5 accent-indigo-600"
+                />
+                <span className="text-[11px] text-slate-600">仅看 SEEKING FREELANCER</span>
+              </label>
+            </div>
+          </div>
+
+          {/* Reddit 需求信号雷达 */}
+          <div
+            className={`rounded-xl border p-4 space-y-3 transition-colors ${
+              draft.sources.reddit?.enabled
+                ? 'border-indigo-300 bg-indigo-50/20'
+                : 'border-slate-200 bg-slate-50/40'
+            }`}
+          >
+            <label className="flex items-start justify-between gap-2 cursor-pointer">
+              <div>
+                <div className="text-xs font-semibold text-slate-900">Reddit 需求信号（主动拓客）</div>
+                <div className="text-[11px] mt-0.5 text-emerald-600">
+                  Arctic Shift 零 Key API · 明牌发单 + 隐性痛点区
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={draft.sources.reddit?.enabled ?? false}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    sources: {
+                      ...draft.sources,
+                      reddit: { ...draft.sources.reddit, enabled: e.target.checked },
+                    },
+                  })
+                }
+                className="w-4 h-4 mt-0.5 accent-indigo-600"
+              />
+            </label>
+
+            <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-200/70">
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-500">轮询间隔（分）</span>
+                <input
+                  type="number"
+                  min={2}
+                  disabled={!draft.sources.reddit?.enabled}
+                  value={draft.scheduler.reddit_interval_minutes ?? 10}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      scheduler: {
+                        ...draft.scheduler,
+                        reddit_interval_minutes: Math.max(2, Number(e.target.value) || 10),
+                      },
+                    })
+                  }
+                  className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white disabled:opacity-50"
+                />
+              </label>
+              <div className="pt-4 text-[11px] text-slate-500 truncate">
+                自动走 community-outreach 破冰 Skill
+              </div>
+            </div>
+          </div>
+
+          {/* GitHub Issues 开源生态定制需求 + 全网悬赏 Bounty 双模式雷达 */}
+          <div
+            className={`md:col-span-2 rounded-xl border p-4 space-y-3 transition-colors ${
+              draft.sources.github_issues?.enabled
+                ? 'border-indigo-300 bg-indigo-50/20'
+                : 'border-slate-200 bg-slate-50/40'
+            }`}
+          >
+            <label className="flex items-start justify-between gap-2 cursor-pointer">
+              <div>
+                <div className="text-xs font-semibold text-slate-900">
+                  GitHub Issues 定制需求 + 全网悬赏 Bounty（主动拓客）
+                </div>
+                <div className="text-[11px] mt-0.5 text-emerald-600">
+                  GitHub Search API（ETag 304 省配额 · 自动解析 $ 悬赏金额）·{' '}
+                  {sec.has_github_token
+                    ? '.env GITHUB_TOKEN 已就绪（30 req/min）'
+                    : '免 Key 匿名可用（10 req/min，填 GITHUB_TOKEN 可提速）'}
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={draft.sources.github_issues?.enabled ?? false}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    sources: {
+                      ...draft.sources,
+                      github_issues: {
+                        ...(draft.sources.github_issues || {
+                          enable_global_bounty: true,
+                          bounty_labels: ['bounty'],
+                          bounty_tech_keywords: ['python', 'typescript', 'react', 'node', 'java', 'go', 'sql', 'api', 'ai', 'llm'],
+                          only_unassigned: true,
+                          max_comments: 12,
+                          repos: ['langgenius/dify', 'apache/superset'],
+                          keywords: ['二开', '私有化', '定制', 'consultant', 'paid support', 'hire'],
+                          lookback_days: 7,
+                          limit_per_repo: 20,
+                        }),
+                        enabled: e.target.checked,
+                      },
+                    },
+                  })
+                }
+                className="w-4 h-4 mt-0.5 accent-indigo-600"
+              />
+            </label>
+
+            <div className="flex flex-wrap items-center gap-4 pt-2 border-t border-slate-200/70">
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!draft.sources.github_issues?.enabled}
+                  checked={draft.sources.github_issues?.enable_global_bounty ?? true}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      sources: {
+                        ...draft.sources,
+                        github_issues: {
+                          ...draft.sources.github_issues,
+                          enable_global_bounty: e.target.checked,
+                        },
+                      },
+                    })
+                  }
+                  className="w-3.5 h-3.5 accent-indigo-600"
+                />
+                <span className="text-[11px] font-medium text-slate-700">
+                  启用全网悬赏 Bounty 搜索
+                </span>
+              </label>
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!draft.sources.github_issues?.enabled}
+                  checked={draft.sources.github_issues?.only_unassigned ?? true}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      sources: {
+                        ...draft.sources,
+                        github_issues: {
+                          ...draft.sources.github_issues,
+                          only_unassigned: e.target.checked,
+                        },
+                      },
+                    })
+                  }
+                  className="w-3.5 h-3.5 accent-indigo-600"
+                />
+                <span className="text-[11px] font-medium text-slate-700">
+                  仅看无人认领（no:assignee）
+                </span>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-500">轮询间隔（分）</span>
+                <input
+                  type="number"
+                  min={5}
+                  disabled={!draft.sources.github_issues?.enabled}
+                  value={draft.scheduler.github_issues_interval_minutes ?? 30}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      scheduler: {
+                        ...draft.scheduler,
+                        github_issues_interval_minutes: Math.max(5, Number(e.target.value) || 30),
+                      },
+                    })
+                  }
+                  className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white disabled:opacity-50"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[11px] text-slate-500">回溯天数 / 最大评论数</span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <input
+                    type="number"
+                    min={1}
+                    max={30}
+                    title="回溯天数"
+                    disabled={!draft.sources.github_issues?.enabled}
+                    value={draft.sources.github_issues?.lookback_days ?? 7}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        sources: {
+                          ...draft.sources,
+                          github_issues: {
+                            ...draft.sources.github_issues,
+                            lookback_days: Math.min(30, Math.max(1, Number(e.target.value) || 7)),
+                          },
+                        },
+                      })
+                    }
+                    className="w-full text-xs px-2 py-1.5 rounded-lg border border-slate-200 bg-white disabled:opacity-50"
+                  />
+                  <input
+                    type="number"
+                    min={0}
+                    max={200}
+                    title="最大允许评论数（0 不限）"
+                    disabled={!draft.sources.github_issues?.enabled}
+                    value={draft.sources.github_issues?.max_comments ?? 12}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        sources: {
+                          ...draft.sources,
+                          github_issues: {
+                            ...draft.sources.github_issues,
+                            max_comments: Math.max(0, Number(e.target.value) || 0),
+                          },
+                        },
+                      })
+                    }
+                    className="w-full text-xs px-2 py-1.5 rounded-lg border border-slate-200 bg-white disabled:opacity-50"
+                  />
+                </div>
+              </label>
+              <label className="sm:col-span-2 space-y-1">
+                <span className="text-[11px] text-slate-500">
+                  全网悬赏标签（逗号分隔，如 bounty）
+                </span>
+                <input
+                  type="text"
+                  disabled={!draft.sources.github_issues?.enabled || !(draft.sources.github_issues?.enable_global_bounty ?? true)}
+                  placeholder="bounty, 💎 Bounty"
+                  value={(draft.sources.github_issues?.bounty_labels || ['bounty']).join(', ')}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      sources: {
+                        ...draft.sources,
+                        github_issues: {
+                          ...draft.sources.github_issues,
+                          bounty_labels: e.target.value
+                            .split(/[,，]/)
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                        },
+                      },
+                    })
+                  }
+                  className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white disabled:opacity-50"
+                />
+              </label>
+              <label className="sm:col-span-2 space-y-1">
+                <span className="text-[11px] text-slate-500">
+                  监控仓库（owner/repo，逗号分隔）
+                </span>
+                <input
+                  type="text"
+                  disabled={!draft.sources.github_issues?.enabled}
+                  placeholder="langgenius/dify, apache/superset"
+                  value={(draft.sources.github_issues?.repos || []).join(', ')}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      sources: {
+                        ...draft.sources,
+                        github_issues: {
+                          ...draft.sources.github_issues,
+                          repos: e.target.value
+                            .split(/[,，]/)
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                        },
+                      },
+                    })
+                  }
+                  className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white disabled:opacity-50"
+                />
+              </label>
+              <label className="sm:col-span-2 space-y-1">
+                <span className="text-[11px] text-slate-500">
+                  仓库二开意图词（逗号分隔）
+                </span>
+                <input
+                  type="text"
+                  disabled={!draft.sources.github_issues?.enabled}
+                  placeholder="二开, 私有化, 定制, consultant, paid support, hire"
+                  value={(draft.sources.github_issues?.keywords || []).join(', ')}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      sources: {
+                        ...draft.sources,
+                        github_issues: {
+                          ...draft.sources.github_issues,
+                          keywords: e.target.value
+                            .split(/[,，]/)
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                        },
+                      },
+                    })
+                  }
+                  className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white disabled:opacity-50"
+                />
               </label>
             </div>
           </div>

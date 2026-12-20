@@ -122,8 +122,18 @@ def rewrite_job_proposal(
             detail="未配置 LLM_API_KEY，无法调用大模型重写提案",
         )
 
-    ai_cfg = runtime.config.ai.model_copy(update={"proposal_skill": payload.proposal_skill})
-    analyzer = AIJobAnalyzer(ai_cfg, runtime.config.secrets)
+    # 用户在详情页显式选择某 Skill 重写时，强制覆盖该次调用的分平台默认映射
+    ai_cfg = runtime.config.ai.model_copy(
+        update={
+            "proposal_skill": payload.proposal_skill,
+            "platform_skills": {record["platform"]: payload.proposal_skill},
+        }
+    )
+    analyzer = AIJobAnalyzer(
+        ai_cfg,
+        runtime.config.secrets,
+        usage_recorder=runtime.storage.record_ai_usage,
+    )
 
     job_model = JobItem(
         platform=record["platform"],
@@ -192,6 +202,15 @@ def parse_job_url(
             url=raw_url.split("?")[0],
             fetched=False,
             message="猿急送页面启用了反爬网关，无法后台直拉正文。已自动识别平台，请在原页面 Cmd+A → Cmd+C 复制整页文本，粘贴到「整页一键粘贴」框即可自动拆解！",
+        )
+
+    # 2.5 小红书链接：识别平台并引导使用 Chrome 剪藏助手或整页粘贴（零封号风险）
+    if "xiaohongshu.com" in host or "xhslink.com" in host:
+        return ParseUrlResponse(
+            platform="xiaohongshu",
+            url=raw_url.split("?")[0],
+            fetched=False,
+            message="小红书需要登录态与签名校验，推荐使用 Chrome「BidScout 剪藏助手」在笔记详情页一键导入（自动提取标题/正文/话题标签/IP属地，0封号风险），或直接粘贴笔记文本到下方导入！",
         )
 
     # 3. Freelancer.com 链接：走官方 REST API 精准提取完整项目信息
@@ -323,11 +342,25 @@ def import_manual_job(
     client_country = (payload.client_country or "").strip() or None
     skills = [s.strip() for s in payload.skills if s and s.strip()]
 
-    target_skill = (payload.proposal_skill or "").strip() or runtime.config.ai.proposal_skill
+    explicit_skill = (payload.proposal_skill or "").strip()
     analyzer: Optional[AIJobAnalyzer] = None
     if runtime.config.ai.enabled and runtime.config.secrets.llm_api_key:
-        ai_cfg = runtime.config.ai.model_copy(update={"proposal_skill": target_skill})
-        analyzer = AIJobAnalyzer(ai_cfg, runtime.config.secrets)
+        if explicit_skill:
+            # 用户在导入弹窗/插件中明确指定了 Skill 时，优先尊重手动选择
+            ai_cfg = runtime.config.ai.model_copy(
+                update={
+                    "proposal_skill": explicit_skill,
+                    "platform_skills": {clean_platform: explicit_skill},
+                }
+            )
+        else:
+            # 未指定时，按 ai.platform_skills[platform] → 全局默认自动路由
+            ai_cfg = runtime.config.ai
+        analyzer = AIJobAnalyzer(
+        ai_cfg,
+        runtime.config.secrets,
+        usage_recorder=runtime.storage.record_ai_usage,
+    )
 
     # 整页一键粘贴模式或未填标题时，自动从原始粘贴文本抽取结构化元信息
     if payload.auto_extract or not clean_title:
@@ -347,13 +380,23 @@ def import_manual_job(
             first_line = next((ln.strip() for ln in clean_desc.splitlines() if ln.strip()), "导入项目")
             clean_title = first_line[:120]
 
-    # 生成稳定的 external_id（若为 Upwork 链接优先提取 ~... 特征 ID，否则哈希去重）
+    # 生成稳定的 external_id（Upwork 提取 ~...，小红书提取笔记 ID，其余哈希去重）
     upwork_match = re.search(r"(~[0-9a-zA-Z]+)", clean_url) if clean_url else None
+    xhs_match = (
+        re.search(r"/(?:explore|discovery/item)/([0-9a-zA-Z]+)", clean_url)
+        if clean_url and clean_platform == "xiaohongshu"
+        else None
+    )
     if upwork_match:
         external_id = upwork_match.group(1)
+    elif xhs_match:
+        external_id = f"xhs-{xhs_match.group(1)}"
     else:
         seed = clean_url or f"{clean_platform}:{clean_title}:{clean_desc[:120]}"
         external_id = f"manual-{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:16]}"
+
+    proactive_platforms = {"xiaohongshu", "reddit", "hackernews", "github_issues"}
+    signal_type = "implicit_pain" if clean_platform in proactive_platforms else "job_board"
 
     job_model = JobItem(
         platform=clean_platform,
@@ -363,6 +406,7 @@ def import_manual_job(
         url=clean_url or f"manual://{clean_platform}/{external_id}",
         skills=skills,
         client_country=client_country,
+        signal_type=signal_type,
         published_at=datetime.now(timezone.utc),
     )
 

@@ -60,6 +60,7 @@ class JobItemOut(BaseModel):
     bid_amount: Optional[str] = None
     bid_notes: Optional[str] = None
     bid_updated_at: Optional[str] = None
+    signal_type: str = "job_board"
     published_at: Optional[str] = None
     created_at: str
     notified_at: Optional[str] = None
@@ -180,6 +181,7 @@ class SecretsStatusOut(BaseModel):
     has_llm_api_key: bool
     llm_model: str
     has_freelancer_token: bool
+    has_github_token: bool = False
     has_imap_credentials: bool
     has_wecom_webhook: bool
     has_dingtalk_webhook: bool
@@ -312,6 +314,22 @@ class DailyTrendItem(BaseModel):
     won: int
 
 
+class AIUsageSummaryOut(BaseModel):
+    """指定统计周期内的 AI Token 消耗与缓存命中统计。"""
+
+    total_calls: int = 0
+    screen_calls: int = 0
+    proposal_calls: int = 0
+    extract_calls: int = 0
+    saved_proposal_calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    cache_hit_tokens: int = 0
+    cache_hit_rate: float = 0.0
+    estimated_cost_cny: float = 0.0
+
+
 class AnalyticsOverviewResponse(BaseModel):
     """仪表盘全景分析响应。"""
 
@@ -324,4 +342,5 @@ class AnalyticsOverviewResponse(BaseModel):
     by_platform: dict[str, int]
     top_skills: list[NameCountItem]
     top_countries: list[NameCountItem]
+    ai_usage: AIUsageSummaryOut = Field(default_factory=AIUsageSummaryOut)
 

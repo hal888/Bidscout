@@ -28,6 +28,9 @@ from src.config import (
     EleduckSourceConfig,
     FilterConfig,
     FreelancerSourceConfig,
+    GitHubIssuesSourceConfig,
+    HackerNewsSourceConfig,
+    RedditSourceConfig,
     SecretsConfig,
     V2exSourceConfig,
 )
@@ -45,6 +48,9 @@ from src.pipeline import RadarPipeline
 from src.sources.eleduck_api import EleduckApiSource
 from src.sources.email_parsers.upwork import parse_upwork_email
 from src.sources.freelancer_api import FreelancerApiSource
+from src.sources.github_issues_source import GitHubIssuesSource
+from src.sources.hn_source import HackerNewsSource
+from src.sources.reddit_source import RedditSource
 from src.sources.v2ex_api import V2exApiSource
 from src.storage import JobStorage
 
@@ -934,3 +940,360 @@ def test_v2ex_api_source_parsing_and_filtering() -> None:
     assert job.bid_count == 3
     assert "酷工作" in job.skills
     assert job.published_at is not None
+
+
+def test_proactive_lead_sources_hn_reddit_and_outreach_skill() -> None:
+    """验证 Hacker News、Reddit 双模式主动需求源解析与 community-outreach 破冰 Skill。"""
+    # 1. 验证 community-outreach Skill 已就绪
+    assert "community-outreach" in list_available_skills(".agents/skills")
+
+    # 2. 验证 Hacker News 仅保留 SEEKING FREELANCER 一级评论
+    hn = HackerNewsSource(HackerNewsSourceConfig(enabled=True, only_seeking_freelancer=True))
+    seeking_freelancer = {
+        "objectID": "44001122",
+        "parent_id": 44000000,
+        "created_at_i": 1797577785,
+        "comment_text": "<p>SEEKING FREELANCER | Remote | Python &amp; FastAPI</p><p>Need help scaling ETL.</p>",
+    }
+    seeking_work = {
+        "objectID": "44001123",
+        "parent_id": 44000000,
+        "comment_text": "<p>SEEKING WORK | Senior React developer available now.</p>",
+    }
+    nested_reply = {
+        "objectID": "44001124",
+        "parent_id": 44001122,
+        "comment_text": "<p>SEEKING FREELANCER reply</p>",
+    }
+    assert hn._should_keep_comment(seeking_freelancer, 44000000) is True
+    assert hn._should_keep_comment(seeking_work, 44000000) is False
+    assert hn._should_keep_comment(nested_reply, 44000000) is False
+
+    hn_job = hn._parse_comment(seeking_freelancer)
+    assert hn_job is not None
+    assert hn_job.platform == "hackernews"
+    assert hn_job.signal_type == "explicit_hiring"
+    assert hn_job.url == "https://news.ycombinator.com/item?id=44001122"
+    assert "FastAPI" in hn_job.description
+
+    # 3. 验证 Reddit Atom RSS 明牌发单区与隐性痛点区解析与过滤
+    reddit = RedditSource(
+        RedditSourceConfig(
+            enabled=True,
+            hiring_subreddits=["forhire"],
+            pain_subreddits=["shopify"],
+            pain_keywords=["automate", "sync"],
+        )
+    )
+    sample_atom = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <id>t3_abc1</id>
+        <title>[Hiring] Need Python developer to build Shopify sync script</title>
+        <link href="https://www.reddit.com/r/forhire/comments/abc1/test/" />
+        <published>2026-12-20T01:00:00+00:00</published>
+        <content type="html">&lt;p&gt;Budget $500, need API sync.&lt;/p&gt;</content>
+      </entry>
+      <entry>
+        <id>t3_abc2</id>
+        <title>[For Hire] Senior Web Developer looking for work</title>
+        <link href="https://www.reddit.com/r/forhire/comments/abc2/self/" />
+        <published>2026-12-20T01:05:00+00:00</published>
+        <content type="html">&lt;p&gt;Hire me.&lt;/p&gt;</content>
+      </entry>
+    </feed>
+    """
+    hiring_items = reddit._parse_atom_feed(sample_atom, subreddit="forhire", signal_type="explicit_hiring")
+    assert len(hiring_items) == 1
+    assert hiring_items[0].platform == "reddit"
+    assert hiring_items[0].signal_type == "explicit_hiring"
+    assert "r/forhire" in hiring_items[0].skills
+
+    pain_atom = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <id>t3_pain1</id>
+        <title>How can I automate inventory sync between Shopify and ERP?</title>
+        <link href="https://www.reddit.com/r/shopify/comments/pain1/sync/" />
+        <updated>2026-12-20T02:00:00+00:00</updated>
+        <content type="html">&lt;p&gt;Doing CSV uploads manually every day.&lt;/p&gt;</content>
+      </entry>
+      <entry>
+        <id>t3_noise1</id>
+        <title>What is your favorite store theme color?</title>
+        <link href="https://www.reddit.com/r/shopify/comments/noise1/theme/" />
+        <updated>2026-12-20T02:05:00+00:00</updated>
+        <content type="html">&lt;p&gt;Just curious.&lt;/p&gt;</content>
+      </entry>
+    </feed>
+    """
+    pain_items = reddit._parse_atom_feed(pain_atom, subreddit="shopify", signal_type="implicit_pain")
+    assert len(pain_items) == 1
+    assert pain_items[0].signal_type == "implicit_pain"
+    assert pain_items[0].external_id == "t3_pain1"
+
+    # 4. 验证 Arctic Shift 公开 API 帖子解析（含 t3_ ID 规范化与 [removed] 过滤）
+    arctic_posts = [
+        {
+            "id": "as9988",
+            "title": "[HIRING] Build FastAPI + React internal tool",
+            "selftext": "Remote contract, $800 budget.",
+            "permalink": "/r/forhire/comments/as9988/build_fastapi/",
+            "created_utc": 1797577785,
+            "num_comments": 2,
+        },
+        {
+            "id": "as9989",
+            "title": "[HIRING] Removed post",
+            "selftext": "[removed]",
+            "permalink": "/r/forhire/comments/as9989/removed/",
+            "created_utc": 1797577790,
+        },
+        {
+            "id": "as9990",
+            "title": "[For Hire] Freelance designer",
+            "selftext": "Portfolio link",
+            "permalink": "/r/forhire/comments/as9990/for_hire/",
+            "created_utc": 1797577795,
+        },
+    ]
+    arctic_items = reddit._parse_post_dicts(arctic_posts, subreddit="forhire", signal_type="explicit_hiring")
+    assert len(arctic_items) == 1
+    assert arctic_items[0].external_id == "t3_as9988"
+    assert arctic_items[0].bid_count == 2
+    assert arctic_items[0].url == "https://www.reddit.com/r/forhire/comments/as9988/build_fastapi/"
+
+
+def test_two_stage_pipeline_saves_tokens_and_tracks_usage() -> None:
+    """验证两阶段 AI 快筛跳过低分单写提案、按信号类型分组命中缓存，以及 Token 用量统计落库。"""
+    storage = JobStorage(":memory:")
+    config = AppConfig()
+    config.filters.include_keywords = []
+    config.ai.min_push_score = 75
+
+    class _TwoStageMockAnalyzer:
+        def __init__(self) -> None:
+            self.screened: list[str] = []
+            self.proposed: list[str] = []
+
+        def screen(self, job: JobItem) -> AIAnalysisResult:
+            self.screened.append(job.external_id)
+            score = 88 if "good" in job.external_id else 40
+            storage.record_ai_usage(
+                {
+                    "stage": "screen",
+                    "model": "deepseek-chat",
+                    "platform": job.platform,
+                    "external_id": job.external_id,
+                    "prompt_tokens": 1000,
+                    "completion_tokens": 100,
+                    "total_tokens": 1100,
+                    "cache_hit_tokens": 800,
+                }
+            )
+            return AIAnalysisResult(
+                match_score=score,
+                is_recommended=score >= 75,
+                matched_skills=["Python"],
+                summary_zh="快筛摘要",
+                risk_flags=[],
+                proposal_en="",
+                proposal_zh="",
+            )
+
+        def generate_proposal(self, job: JobItem, screening: AIAnalysisResult) -> AIAnalysisResult:
+            self.proposed.append(job.external_id)
+            storage.record_ai_usage(
+                {
+                    "stage": "proposal",
+                    "model": "deepseek-chat",
+                    "platform": job.platform,
+                    "external_id": job.external_id,
+                    "prompt_tokens": 2000,
+                    "completion_tokens": 500,
+                    "total_tokens": 2500,
+                    "cache_hit_tokens": 1500,
+                }
+            )
+            return screening.model_copy(
+                update={
+                    "proposal_en": "Hi, I can solve this quickly.",
+                    "proposal_translation": "您好，我可以快速解决这个问题。",
+                    "proposal_zh": "您好，我可以快速解决这个问题。",
+                    "proposal_skill": "community-outreach"
+                    if job.signal_type != "job_board"
+                    else "upwork-skills",
+                }
+            )
+
+    analyzer = _TwoStageMockAnalyzer()
+    notifier = _MockNotifier()
+    pipeline = RadarPipeline(
+        config=config,
+        storage=storage,
+        rule_filter=RuleFilter(config.filters),
+        analyzer=analyzer,  # type: ignore[arg-type]
+        notifiers=[notifier],
+    )
+
+    jobs = [
+        JobItem(
+            platform="reddit",
+            external_id="good-reddit-1",
+            title="Need Shopify sync",
+            description="Automate ERP sync",
+            url="https://reddit.com/1",
+            signal_type="implicit_pain",
+        ),
+        JobItem(
+            platform="v2ex",
+            external_id="low-v2ex-1",
+            title="招数值策划",
+            description="游戏数值",
+            url="https://v2ex.com/1",
+            signal_type="job_board",
+        ),
+        JobItem(
+            platform="freelancer",
+            external_id="good-fl-1",
+            title="Build FastAPI backend",
+            description="Python API",
+            url="https://freelancer.com/1",
+            signal_type="job_board",
+        ),
+    ]
+
+    stats = pipeline.process_batch(jobs)
+    assert stats["filtered_ai"] == 1
+    assert stats["notified"] == 2
+    # 全部 3 条都经过轻量快筛，但低分单 low-v2ex-1 跳过了写提案
+    assert analyzer.screened == ["good-reddit-1", "low-v2ex-1", "good-fl-1"]
+    # L2b 精写按 signal_type 分组（job_board 在前，implicit_pain 在后），避免 Skill 切换击穿缓存
+    assert analyzer.proposed == ["good-fl-1", "good-reddit-1"]
+
+    overview = storage.get_analytics_overview(range_key="today")
+    usage = overview["ai_usage"]
+    assert usage["total_calls"] == 5
+    assert usage["screen_calls"] == 3
+    assert usage["proposal_calls"] == 2
+    assert usage["saved_proposal_calls"] == 1
+    assert usage["prompt_tokens"] == 7000
+    assert usage["completion_tokens"] == 1300
+    assert usage["cache_hit_tokens"] == 5400
+    assert usage["cache_hit_rate"] == 77.1
+    assert usage["estimated_cost_cny"] > 0
+
+    storage.close()
+
+
+def test_github_issues_source_parsing_and_filtering() -> None:
+    """验证 GitHub Issues 定制需求雷达的意图词初筛、PR 剔除与标准 JobItem 解析。"""
+    source = GitHubIssuesSource(
+        GitHubIssuesSourceConfig(
+            enabled=True,
+            repos=["langgenius/dify"],
+            keywords=["二开", "私有化", "consultant", "paid support"],
+        )
+    )
+    matched_issue = {
+        "number": 12888,
+        "title": "寻求 Dify 私有化部署与企业微信二开支持",
+        "body": "我们团队希望定制私有化集群并接入内部 SSO，有预算。",
+        "html_url": "https://github.com/langgenius/dify/issues/12888",
+        "created_at": "2026-12-20T03:00:00Z",
+        "comments": 2,
+        "user": {"login": "enterprise-buyer"},
+        "labels": [{"name": "enterprise"}, {"name": "deployment"}],
+    }
+    plain_bug = {
+        "number": 12889,
+        "title": "Typo in README.md",
+        "body": "Small spelling mistake on line 10.",
+        "html_url": "https://github.com/langgenius/dify/issues/12889",
+        "created_at": "2026-12-20T03:05:00Z",
+        "comments": 0,
+        "labels": [{"name": "bug"}],
+    }
+    pr_item = {
+        **matched_issue,
+        "number": 12890,
+        "pull_request": {"url": "https://api.github.com/repos/langgenius/dify/pulls/12890"},
+    }
+
+    assert source._matches_keywords(matched_issue) is True
+    assert source._matches_keywords(plain_bug) is False
+    assert source._matches_keywords(pr_item) is False
+
+    job = source._parse_issue(matched_issue, repo="langgenius/dify")
+    assert job is not None
+    assert job.platform == "github_issues"
+    assert job.external_id == "langgenius/dify#12888"
+    assert job.signal_type == "implicit_pain"
+    assert job.bid_count == 2
+    assert "langgenius/dify" in job.skills
+    assert "enterprise" in job.skills
+    assert job.published_at is not None
+    assert "@enterprise-buyer" in job.description
+
+    # 验证全网悬赏 Bounty 模式：自动提取 $ 金额、技术栈初筛与高评论防内卷过滤
+    bounty_issue = {
+        "number": 402,
+        "title": "[$1,200] Build Python async webhook connector",
+        "body": "Paid bounty for adding FastAPI webhook support. Reward: 1200 USDC.",
+        "html_url": "https://github.com/acme/sdk/issues/402",
+        "repository_url": "https://api.github.com/repos/acme/sdk",
+        "created_at": "2026-12-20T04:00:00Z",
+        "comments": 1,
+        "labels": [{"name": "bounty"}, {"name": "python"}],
+    }
+    crowded_bounty = {**bounty_issue, "number": 403, "comments": 35}
+    non_dev_bounty = {
+        **bounty_issue,
+        "number": 404,
+        "title": "Literature audit for biology paper",
+        "body": "No coding required.",
+        "labels": [{"name": "bounty"}],
+    }
+
+    assert source._matches_bounty_rules(bounty_issue) is True
+    assert source._matches_bounty_rules(crowded_bounty) is False
+    assert source._matches_bounty_rules(non_dev_bounty) is False
+
+    bounty_job = source._parse_issue(
+        bounty_issue,
+        repo=source._extract_repo_name(bounty_issue),
+        signal_type="explicit_hiring",
+    )
+    assert bounty_job is not None
+    assert bounty_job.external_id == "acme/sdk#402"
+    assert bounty_job.signal_type == "explicit_hiring"
+    assert bounty_job.budget_type == "fixed"
+    assert bounty_job.budget_min == 1200.0
+    assert bounty_job.budget_max == 1200.0
+    assert source._extract_bounty_usd("Fix bug", ["bounty"], "Reward 500 USDC") == 500.0
+
+
+def test_per_platform_skill_routing() -> None:
+    """验证不同平台自动路由到各自的专属竞标/破冰 Skill（含 upwork_email 复用与全局默认回退）。"""
+    analyzer = AIJobAnalyzer(
+        AIConfig(
+            profile_path="nonexistent.md",
+            proposal_skill="bid-proposal",
+            platform_skills={
+                "freelancer": "upwork-proposal-writing-skill",
+                "upwork": "upwork-skills",
+                "xiaohongshu": "community-outreach",
+            },
+        ),
+        SecretsConfig(),
+    )
+
+    fl_job = JobItem(platform="freelancer", external_id="1", title="FL", description="d", url="https://a")
+    up_email_job = JobItem(platform="upwork_email", external_id="2", title="UP", description="d", url="https://b")
+    xhs_job = JobItem(platform="xiaohongshu", external_id="3", title="XHS", description="d", url="https://c")
+    v2ex_job = JobItem(platform="v2ex", external_id="4", title="V2", description="d", url="https://d")
+
+    assert analyzer.get_effective_skill_name(fl_job) == "upwork-proposal-writing-skill"
+    assert analyzer.get_effective_skill_name(up_email_job) == "upwork-skills"
+    assert analyzer.get_effective_skill_name(xhs_job) == "community-outreach"
+    assert analyzer.get_effective_skill_name(v2ex_job) == "bid-proposal"

@@ -43,6 +43,7 @@ export interface JobItem {
   bid_amount: string | null;
   bid_notes: string | null;
   bid_updated_at: string | null;
+  signal_type?: string;
   published_at: string | null;
   created_at: string;
   notified_at: string | null;
@@ -111,6 +112,7 @@ export interface SecretsStatus {
   has_llm_api_key: boolean;
   llm_model: string;
   has_freelancer_token: boolean;
+  has_github_token?: boolean;
   has_imap_credentials: boolean;
   has_wecom_webhook: boolean;
   has_dingtalk_webhook: boolean;
@@ -124,6 +126,9 @@ export interface BusinessConfig {
     email_interval_minutes: number;
     eleduck_interval_minutes: number;
     v2ex_interval_minutes: number;
+    hn_interval_minutes: number;
+    reddit_interval_minutes: number;
+    github_issues_interval_minutes: number;
   };
   sources: {
     freelancer: {
@@ -152,6 +157,29 @@ export interface BusinessConfig {
       nodes: string[];
       only_remote_or_freelance: boolean;
     };
+    hackernews: {
+      enabled: boolean;
+      limit_per_story: number;
+      only_seeking_freelancer: boolean;
+    };
+    reddit: {
+      enabled: boolean;
+      hiring_subreddits: string[];
+      pain_subreddits: string[];
+      pain_keywords: string[];
+    };
+    github_issues: {
+      enabled: boolean;
+      enable_global_bounty?: boolean;
+      bounty_labels?: string[];
+      bounty_tech_keywords?: string[];
+      only_unassigned?: boolean;
+      max_comments?: number;
+      repos: string[];
+      keywords: string[];
+      lookback_days: number;
+      limit_per_repo: number;
+    };
   };
   filters: {
     include_keywords: string[];
@@ -167,6 +195,7 @@ export interface BusinessConfig {
     max_proposal_chars: number;
     proposal_translation_language: string;
     proposal_skill: string;
+    platform_skills?: Record<string, string>;
     skills_dir: string;
     temperature: number;
     profile_path: string;
@@ -262,6 +291,20 @@ export interface KPIOverview {
   win_rate: number;
 }
 
+export interface AIUsageSummary {
+  total_calls: number;
+  screen_calls: number;
+  proposal_calls: number;
+  extract_calls: number;
+  saved_proposal_calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cache_hit_tokens: number;
+  cache_hit_rate: number;
+  estimated_cost_cny: number;
+}
+
 export interface AnalyticsOverview {
   period: PeriodInfo;
   kpi: KPIOverview;
@@ -272,6 +315,7 @@ export interface AnalyticsOverview {
   by_platform: Record<string, number>;
   top_skills: Array<{ name: string; count: number }>;
   top_countries: Array<{ name: string; count: number }>;
+  ai_usage?: AIUsageSummary;
 }
 
 export const BID_STATUS_META: Record<

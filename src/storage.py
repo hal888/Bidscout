@@ -63,6 +63,7 @@ class JobStorage:
                     bid_amount        TEXT,
                     bid_notes         TEXT,
                     bid_updated_at    TEXT,
+                    signal_type       TEXT DEFAULT 'job_board',
                     published_at      TEXT,
                     created_at        TEXT NOT NULL,
                     notified_at       TEXT,
@@ -101,6 +102,22 @@ class JobStorage:
 
                 CREATE INDEX IF NOT EXISTS idx_skill_stats_platform_rank
                     ON skill_stats(platform, rank);
+
+                CREATE TABLE IF NOT EXISTS ai_usage_logs (
+                    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                    stage             TEXT NOT NULL,
+                    model             TEXT NOT NULL,
+                    platform          TEXT,
+                    external_id       TEXT,
+                    prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+                    completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    total_tokens      INTEGER NOT NULL DEFAULT 0,
+                    cache_hit_tokens  INTEGER NOT NULL DEFAULT 0,
+                    created_at        TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_ai_usage_created_at
+                    ON ai_usage_logs(created_at);
                 """
             )
             # 兼容历史版本数据库：自动补充缺失的字段
@@ -134,6 +151,8 @@ class JobStorage:
             self._conn.execute("ALTER TABLE jobs ADD COLUMN bid_updated_at TEXT")
         if "published_at" not in existing_columns:
             self._conn.execute("ALTER TABLE jobs ADD COLUMN published_at TEXT")
+        if "signal_type" not in existing_columns:
+            self._conn.execute("ALTER TABLE jobs ADD COLUMN signal_type TEXT DEFAULT 'job_board'")
 
     def exists(self, platform: str, external_id: str) -> bool:
         """
@@ -189,8 +208,8 @@ class JobStorage:
                     platform, external_id, title, description, url, budget_text, bid_count,
                     payment_verified, client_country, skills, status, reject_reason, match_score,
                     summary_zh, risk_flags, proposal_en, proposal_zh, proposal_skill,
-                    published_at, created_at, notified_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    signal_type, published_at, created_at, notified_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(platform, external_id) DO UPDATE SET
                     description = COALESCE(excluded.description, jobs.description),
                     client_country = COALESCE(excluded.client_country, jobs.client_country),
@@ -203,6 +222,7 @@ class JobStorage:
                     proposal_en = excluded.proposal_en,
                     proposal_zh = excluded.proposal_zh,
                     proposal_skill = excluded.proposal_skill,
+                    signal_type = COALESCE(excluded.signal_type, jobs.signal_type),
                     published_at = COALESCE(excluded.published_at, jobs.published_at),
                     notified_at = COALESCE(excluded.notified_at, jobs.notified_at)
                 """,
@@ -225,6 +245,7 @@ class JobStorage:
                     analysis.proposal_en if analysis else None,
                     analysis.proposal_zh if analysis else None,
                     (analysis.proposal_skill or None) if analysis else None,
+                    job.signal_type or "job_board",
                     published_iso,
                     now_iso,
                     notified_at,
@@ -611,6 +632,8 @@ class JobStorage:
             conditions.append("status = 'notified'")
         elif tab == "active_bids":
             conditions.append("COALESCE(bid_status, 'new') IN ('bid_sent', 'replied', 'interviewing', 'won')")
+        elif tab == "proactive":
+            conditions.append("COALESCE(signal_type, 'job_board') IN ('explicit_hiring', 'implicit_pain')")
 
         if platform:
             conditions.append("platform = ?")
@@ -1067,6 +1090,8 @@ class JobStorage:
         ]
         top_countries = [{"name": name, "count": cnt} for name, cnt in country_counter.most_common(8)]
 
+        ai_usage = self.get_ai_usage_summary(start_date=period_start, end_date=period_end)
+
         return {
             "period": {
                 "range": clean_range,
@@ -1089,6 +1114,110 @@ class JobStorage:
             "by_platform": dict(platform_counter.most_common()),
             "top_skills": top_skills,
             "top_countries": top_countries,
+            "ai_usage": ai_usage,
+        }
+
+    def record_ai_usage(self, usage: dict[str, Any]) -> None:
+        """记录单次大模型调用的 Token 消耗与前缀缓存命中情况。"""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        prompt_tokens = max(0, int(usage.get("prompt_tokens") or 0))
+        completion_tokens = max(0, int(usage.get("completion_tokens") or 0))
+        total_tokens = max(prompt_tokens + completion_tokens, int(usage.get("total_tokens") or 0))
+        cache_hit_tokens = max(0, min(prompt_tokens, int(usage.get("cache_hit_tokens") or 0)))
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO ai_usage_logs (
+                    stage, model, platform, external_id,
+                    prompt_tokens, completion_tokens, total_tokens, cache_hit_tokens, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(usage.get("stage") or "analyze"),
+                    str(usage.get("model") or "unknown"),
+                    usage.get("platform"),
+                    usage.get("external_id"),
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    cache_hit_tokens,
+                    now_iso,
+                ),
+            )
+
+    def get_ai_usage_summary(
+        self,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+    ) -> dict[str, Any]:
+        """汇总指定东八区日期区间内的 AI 调用次数、Token 消耗、缓存命中率与参考费用。"""
+        rows = self._conn.execute(
+            """
+            SELECT stage, prompt_tokens, completion_tokens, total_tokens, cache_hit_tokens, created_at
+            FROM ai_usage_logs
+            """
+        ).fetchall()
+
+        total_calls = 0
+        screen_calls = 0
+        proposal_calls = 0
+        extract_calls = 0
+        prompt_tokens = 0
+        completion_tokens = 0
+        total_tokens = 0
+        cache_hit_tokens = 0
+
+        for row in rows:
+            created_raw = row["created_at"]
+            if start_date is not None or end_date is not None:
+                try:
+                    dt_utc = datetime.fromisoformat(str(created_raw).replace("Z", "+00:00"))
+                    if dt_utc.tzinfo is None:
+                        dt_utc = dt_utc.replace(tzinfo=timezone.utc)
+                    d_utc8 = dt_utc.astimezone(UTC_PLUS_8).date()
+                except ValueError:
+                    continue
+                if start_date is not None and d_utc8 < start_date:
+                    continue
+                if end_date is not None and d_utc8 > end_date:
+                    continue
+
+            total_calls += 1
+            stage = str(row["stage"] or "")
+            if stage == "screen":
+                screen_calls += 1
+            elif stage in ("proposal", "analyze"):
+                proposal_calls += 1
+            elif stage == "extract":
+                extract_calls += 1
+
+            prompt_tokens += int(row["prompt_tokens"] or 0)
+            completion_tokens += int(row["completion_tokens"] or 0)
+            total_tokens += int(row["total_tokens"] or 0)
+            cache_hit_tokens += int(row["cache_hit_tokens"] or 0)
+
+        cache_miss_tokens = max(0, prompt_tokens - cache_hit_tokens)
+        cache_hit_rate = round(cache_hit_tokens / prompt_tokens * 100.0, 1) if prompt_tokens else 0.0
+        # 参考 DeepSeek-V3 官方定价估算（人民币）：缓存未命中 ¥2/1M、缓存命中 ¥0.2/1M、输出 ¥8/1M
+        estimated_cost_cny = round(
+            (cache_miss_tokens * 2.0 + cache_hit_tokens * 0.2 + completion_tokens * 8.0) / 1_000_000.0,
+            4,
+        )
+        saved_proposal_calls = max(0, screen_calls - proposal_calls) if screen_calls > 0 else 0
+
+        return {
+            "total_calls": total_calls,
+            "screen_calls": screen_calls,
+            "proposal_calls": proposal_calls,
+            "extract_calls": extract_calls,
+            "saved_proposal_calls": saved_proposal_calls,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+            "cache_hit_tokens": cache_hit_tokens,
+            "cache_hit_rate": cache_hit_rate,
+            "estimated_cost_cny": estimated_cost_cny,
         }
 
     def close(self) -> None:

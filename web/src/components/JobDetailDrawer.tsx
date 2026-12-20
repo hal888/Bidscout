@@ -158,6 +158,11 @@ export const JobDetailDrawer: React.FC<JobDetailDrawerProps> = ({
               <span className="text-xs px-2 py-0.5 rounded-md bg-slate-200/80 text-slate-700 font-medium">
                 {job?.platform || '...'}
               </span>
+              {job?.signal_type && job.signal_type !== 'job_board' && (
+                <span className="text-xs px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 font-semibold">
+                  {job.signal_type === 'explicit_hiring' ? '💡 明牌发单' : '🔍 隐性痛点'}
+                </span>
+              )}
               {job?.client_country && (
                 <span className="text-xs text-slate-500 flex items-center gap-1">
                   <Globe className="w-3.5 h-3.5" />
@@ -188,6 +193,20 @@ export const JobDetailDrawer: React.FC<JobDetailDrawerProps> = ({
             </div>
           ) : (
             <>
+              {/* 主动拓客信号破冰策略提示 */}
+              {job.signal_type && job.signal_type !== 'job_board' && (
+                <div className="rounded-xl bg-amber-50 border border-amber-200/80 p-3 text-xs text-amber-900 space-y-1">
+                  <div className="font-semibold">
+                    💡 社区主动破冰策略（Value-First · 零推销感）
+                  </div>
+                  <p className="text-amber-800/90 leading-relaxed">
+                    {job.signal_type === 'explicit_hiring'
+                      ? '对方已在社区明确招人：直接回应核心技术点 + 1 个真实量化案例 + 轻提问收尾，避免发外包平台模板信。'
+                      : '属于隐性痛点/定制需求：建议先在原帖/Issue 评论区给出 2 步免费排查或落地方案建立信任，再轻私信附同类案例。'}
+                  </p>
+                </div>
+              )}
+
               {/* 元信息卡片 */}
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
                 <div className="rounded-lg bg-slate-50 border border-slate-200/80 p-2.5">

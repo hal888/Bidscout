@@ -5,6 +5,7 @@ import {
   Award,
   BarChart2,
   Calendar,
+  Cpu,
   Flame,
   Globe,
   Inbox,
@@ -101,7 +102,17 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onGoToInbox }) => 
     );
   }
 
-  const { period, kpi, previous_kpi, daily_trend, funnel, skill_comparison, top_skills, top_countries } = data;
+  const {
+    period,
+    kpi,
+    previous_kpi,
+    daily_trend,
+    funnel,
+    skill_comparison,
+    top_skills,
+    top_countries,
+    ai_usage,
+  } = data;
   const maxFunnel = Math.max(1, ...funnel.map((f) => f.count));
   const maxTrendTotal = Math.max(1, ...daily_trend.map((d) => d.total));
   const isCustomActive = Boolean(customStart || customEnd);
@@ -247,6 +258,69 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onGoToInbox }) => 
           </div>
         </div>
       </div>
+
+      {/* AI Token 消耗与两阶段省钱监控条 */}
+      {ai_usage && (
+        <div className="rounded-2xl bg-gradient-to-r from-slate-900 via-slate-800 to-indigo-950 text-white p-4 sm:px-5 shadow-xs">
+          <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-xl bg-white/10 flex items-center justify-center shrink-0">
+                <Cpu className="w-4 h-4 text-emerald-300" />
+              </div>
+              <div>
+                <div className="text-sm font-semibold flex items-center gap-2 flex-wrap">
+                  <span>AI Token 消耗与省钱监控</span>
+                  <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 border border-emerald-400/20">
+                    两阶段快筛已开启
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-300 mt-0.5">
+                  低分单跳过写提案，固定前缀最大化命中 Prompt Caching（费用按 DeepSeek-V3 参考价估算）
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 lg:gap-5 text-xs">
+              <div>
+                <div className="text-slate-400 text-[11px]">总消耗 Token</div>
+                <div className="text-base font-bold mt-0.5">
+                  {ai_usage.total_tokens.toLocaleString()}
+                </div>
+                <div className="text-[10px] text-slate-400">
+                  入 {ai_usage.prompt_tokens.toLocaleString()} / 出 {ai_usage.completion_tokens.toLocaleString()}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-400 text-[11px]">前缀缓存命中率</div>
+                <div className="text-base font-bold text-emerald-300 mt-0.5">
+                  {ai_usage.cache_hit_rate}%
+                </div>
+                <div className="text-[10px] text-slate-400">
+                  命中 {ai_usage.cache_hit_tokens.toLocaleString()} tok
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-400 text-[11px]">已省提案调用</div>
+                <div className="text-base font-bold text-amber-300 mt-0.5">
+                  {ai_usage.saved_proposal_calls} 次
+                </div>
+                <div className="text-[10px] text-slate-400">
+                  快筛 {ai_usage.screen_calls} / 精写 {ai_usage.proposal_calls}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-400 text-[11px]">参考估算费用</div>
+                <div className="text-base font-bold text-sky-300 mt-0.5">
+                  ¥{ai_usage.estimated_cost_cny.toFixed(4)}
+                </div>
+                <div className="text-[10px] text-slate-400">
+                  共 {ai_usage.total_calls} 次调用
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 每日趋势图（支持点击某一天柱子直接下钻到接单工作台查看当日项目） */}
       {daily_trend.length > 0 && (

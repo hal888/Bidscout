@@ -32,6 +32,9 @@ from src.sources.base import BaseSource
 from src.sources.eleduck_api import EleduckApiSource
 from src.sources.email_imap import EmailImapSource
 from src.sources.freelancer_api import FreelancerApiSource
+from src.sources.github_issues_source import GitHubIssuesSource
+from src.sources.hn_source import HackerNewsSource
+from src.sources.reddit_source import RedditSource
 from src.sources.v2ex_api import V2exApiSource
 from src.storage import JobStorage
 
@@ -105,6 +108,27 @@ def build_sources(config: AppConfig) -> list[tuple[BaseSource, int]]:
             (
                 V2exApiSource(config.sources.v2ex),
                 config.scheduler.v2ex_interval_minutes,
+            )
+        )
+    if config.sources.hackernews.enabled:
+        sources.append(
+            (
+                HackerNewsSource(config.sources.hackernews),
+                config.scheduler.hn_interval_minutes,
+            )
+        )
+    if config.sources.reddit.enabled:
+        sources.append(
+            (
+                RedditSource(config.sources.reddit, config.secrets),
+                config.scheduler.reddit_interval_minutes,
+            )
+        )
+    if config.sources.github_issues.enabled:
+        sources.append(
+            (
+                GitHubIssuesSource(config.sources.github_issues, config.secrets),
+                config.scheduler.github_issues_interval_minutes,
             )
         )
     return sources
@@ -367,7 +391,11 @@ def main() -> None:
 
     storage = JobStorage(config.storage.db_path)
     rule_filter = RuleFilter(config.filters)
-    analyzer = AIJobAnalyzer(config.ai, config.secrets) if config.ai.enabled else None
+    analyzer = (
+        AIJobAnalyzer(config.ai, config.secrets, usage_recorder=storage.record_ai_usage)
+        if config.ai.enabled
+        else None
+    )
     notifiers = build_notifiers(config)
     sources = build_sources(config)
 

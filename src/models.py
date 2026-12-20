@@ -68,6 +68,10 @@ class JobItem(BaseModel):
     payment_verified: Optional[bool] = Field(default=None, description="雇主是否已验证付款方式")
     client_country: Optional[str] = Field(default=None, description="雇主所在国家或地区")
     published_at: Optional[datetime] = Field(default=None, description="项目发布时间")
+    signal_type: str = Field(
+        default="job_board",
+        description="信号来源类型：job_board（传统外包平台） / explicit_hiring（社区明牌招人） / implicit_pain（社区隐性痛点）",
+    )
     raw_payload: Optional[str] = Field(default=None, description="原始报文或邮件正文，便于排障")
 
     def _resolve_usd_rate(self) -> Optional[float]:

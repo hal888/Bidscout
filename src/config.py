@@ -23,6 +23,13 @@ class SchedulerConfig(BaseModel):
     email_interval_minutes: int = Field(default=1, ge=1, description="邮箱 IMAP 轮询间隔（分钟）")
     eleduck_interval_minutes: int = Field(default=5, ge=1, description="电鸭社区 API 轮询间隔（分钟）")
     v2ex_interval_minutes: int = Field(default=5, ge=1, description="V2EX API 轮询间隔（分钟）")
+    hn_interval_minutes: int = Field(default=60, ge=5, description="Hacker News 月度自由职业帖轮询间隔（分钟）")
+    reddit_interval_minutes: int = Field(default=10, ge=2, description="Reddit 需求板块轮询间隔（分钟）")
+    github_issues_interval_minutes: int = Field(
+        default=30,
+        ge=5,
+        description="GitHub Issues 定制需求雷达轮询间隔（分钟）",
+    )
 
 
 class FreelancerSourceConfig(BaseModel):
@@ -75,6 +82,112 @@ class V2exSourceConfig(BaseModel):
     )
 
 
+class HackerNewsSourceConfig(BaseModel):
+    """Hacker News（Algolia 官方公开 API）月度自由职业帖数据源配置。"""
+
+    enabled: bool = Field(default=False, description="是否启用 Hacker News 自由职业需求采集")
+    limit_per_story: int = Field(default=40, ge=5, le=100, description="每次拉取最新一级评论条数上限")
+    only_seeking_freelancer: bool = Field(
+        default=True,
+        description="是否仅保留 SEEKING FREELANCER 发单评论，自动剔除 SEEKING WORK 同行求职帖",
+    )
+
+
+class RedditSourceConfig(BaseModel):
+    """Reddit（官方 Atom RSS）明牌发单区与隐性痛点区需求信号源配置。"""
+
+    enabled: bool = Field(default=False, description="是否启用 Reddit 需求信号采集")
+    hiring_subreddits: list[str] = Field(
+        default_factory=lambda: ["forhire", "hiring", "freelance_forhire"],
+        description="明牌发单板块（自动仅保留 [Hiring]，剔除 [For Hire]）",
+    )
+    pain_subreddits: list[str] = Field(
+        default_factory=lambda: ["shopify", "automation", "SaaS", "smallbusiness"],
+        description="隐性痛点求助板块（按 pain_keywords 初筛后交由 AI 判定付费意图）",
+    )
+    pain_keywords: list[str] = Field(
+        default_factory=lambda: [
+            "looking for",
+            "hire",
+            "need help",
+            "automate",
+            "automation",
+            "sync",
+            "slow",
+            "consultant",
+            "budget",
+            "quote",
+            "developer",
+            "api",
+        ],
+        description="隐性痛点板块的求助/外包意图初筛关键词",
+    )
+
+
+class GitHubIssuesSourceConfig(BaseModel):
+    """GitHub Issues 开源生态定制需求 + 全网悬赏 Bounty 双模式雷达配置。"""
+
+    enabled: bool = Field(default=False, description="是否启用 GitHub Issues 采集")
+    enable_global_bounty: bool = Field(
+        default=True,
+        description="是否启用全网悬赏 Bounty 模式（自动搜索无人认领悬赏 Issue 并提取金额）",
+    )
+    bounty_labels: list[str] = Field(
+        default_factory=lambda: ["bounty"],
+        description="全网悬赏搜索的 Issue 标签列表（如 bounty、💎 Bounty）",
+    )
+    bounty_tech_keywords: list[str] = Field(
+        default_factory=lambda: [
+            "python",
+            "typescript",
+            "javascript",
+            "react",
+            "next.js",
+            "node",
+            "java",
+            "go",
+            "rust",
+            "sql",
+            "api",
+            "cli",
+            "sdk",
+            "ai",
+            "llm",
+        ],
+        description="全网悬赏模式的技术栈本地初筛词（过滤非软件开发类悬赏噪音）",
+    )
+    only_unassigned: bool = Field(
+        default=True,
+        description="是否仅拉取无人认领（no:assignee）的 Issue",
+    )
+    max_comments: int = Field(
+        default=12,
+        ge=0,
+        le=200,
+        description="最大允许评论数（超过视为高竞争扎堆帖，0 表示不限）",
+    )
+    repos: list[str] = Field(
+        default_factory=lambda: ["langgenius/dify", "apache/superset"],
+        description="指定监控的开源项目仓库列表（owner/repo 格式，用于捕捉二开/私有化咨询）",
+    )
+    keywords: list[str] = Field(
+        default_factory=lambda: [
+            "二开",
+            "私有化",
+            "定制",
+            "商业",
+            "consultant",
+            "paid support",
+            "hire",
+            "freelancer",
+            "enterprise",
+        ],
+        description="指定仓库模式用于过滤普通 Bug 报告、保留二开/部署/咨询意向的关键词",
+    )
+    lookback_days: int = Field(default=7, ge=1, le=30, description="仅扫描最近 N 天内新创建的 Open Issues")
+    limit_per_repo: int = Field(default=20, ge=5, le=50, description="单次查询返回最新 Issue 上限")
+
+
 class SourcesConfig(BaseModel):
     """所有数据源配置集合。"""
 
@@ -82,6 +195,9 @@ class SourcesConfig(BaseModel):
     email_imap: EmailImapSourceConfig = Field(default_factory=EmailImapSourceConfig)
     eleduck: EleduckSourceConfig = Field(default_factory=EleduckSourceConfig)
     v2ex: V2exSourceConfig = Field(default_factory=V2exSourceConfig)
+    hackernews: HackerNewsSourceConfig = Field(default_factory=HackerNewsSourceConfig)
+    reddit: RedditSourceConfig = Field(default_factory=RedditSourceConfig)
+    github_issues: GitHubIssuesSourceConfig = Field(default_factory=GitHubIssuesSourceConfig)
 
 
 class FilterConfig(BaseModel):
@@ -113,8 +229,20 @@ class AIConfig(BaseModel):
     proposal_skill: str = Field(
         default="bid-proposal",
         description=(
-            "用于生成竞标提案的 Skill 名称或 SKILL.md 文件路径"
+            "全局默认竞标提案 Skill 名称或 SKILL.md 文件路径"
             "（内置可选: bid-proposal / upwork-proposal-writing-skill / upwork-proposal-generator / upwork-skills）"
+        ),
+    )
+    platform_skills: dict[str, str] = Field(
+        default_factory=lambda: {
+            "reddit": "community-outreach",
+            "hackernews": "community-outreach",
+            "github_issues": "community-outreach",
+            "xiaohongshu": "community-outreach",
+        },
+        description=(
+            "按平台覆盖使用的专属 Skill 映射（如 {'freelancer': 'bid-proposal', 'upwork': 'upwork-skills', "
+            "'reddit': 'community-outreach'}；未配置或留空时回退至全局默认 proposal_skill）"
         ),
     )
     skills_dir: str = Field(
@@ -162,6 +290,9 @@ class SecretsConfig(BaseModel):
     llm_model: str = "deepseek-chat"
 
     freelancer_oauth_token: str = ""
+    reddit_client_id: str = ""
+    reddit_client_secret: str = ""
+    github_token: str = ""
 
     imap_host: str = ""
     imap_port: int = 993
@@ -227,6 +358,9 @@ def load_config(
         llm_base_url=os.getenv("LLM_BASE_URL", "https://api.deepseek.com/v1").strip(),
         llm_model=os.getenv("LLM_MODEL", "deepseek-chat").strip(),
         freelancer_oauth_token=os.getenv("FREELANCER_OAUTH_TOKEN", "").strip(),
+        reddit_client_id=os.getenv("REDDIT_CLIENT_ID", "").strip(),
+        reddit_client_secret=os.getenv("REDDIT_CLIENT_SECRET", "").strip(),
+        github_token=os.getenv("GITHUB_TOKEN", "").strip(),
         imap_host=os.getenv("IMAP_HOST", "").strip(),
         imap_port=int(imap_port_raw) if imap_port_raw.isdigit() else 993,
         imap_user=os.getenv("IMAP_USER", "").strip(),

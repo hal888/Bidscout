@@ -14,6 +14,7 @@ import type { JobDetail } from '../types/api';
 
 const PLATFORM_OPTIONS = [
   { key: 'upwork', label: 'Upwork' },
+  { key: 'xiaohongshu', label: '小红书' },
   { key: 'yuanjisong', label: '猿急送' },
   { key: 'eleduck', label: '电鸭社区' },
   { key: 'freelancer', label: 'Freelancer' },

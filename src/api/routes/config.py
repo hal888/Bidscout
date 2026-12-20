@@ -31,6 +31,7 @@ def _build_secrets_status(config: AppConfig) -> SecretsStatusOut:
         has_llm_api_key=bool(s.llm_api_key),
         llm_model=s.llm_model,
         has_freelancer_token=bool(s.freelancer_oauth_token),
+        has_github_token=bool(s.github_token),
         has_imap_credentials=bool(s.imap_host and s.imap_user and s.imap_password),
         has_wecom_webhook=bool(s.wecom_webhook_url),
         has_dingtalk_webhook=bool(s.dingtalk_webhook_url),
