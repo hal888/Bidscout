@@ -69,11 +69,16 @@ def update_config(
     """
     校验并保存更新后的业务配置到 config.yaml，同时热更新内存中的配置对象。
     """
+    # 安全加固：锁定服务端敏感文件路径字段，禁止通过 Web 接口篡改 profile_path / skills_dir / storage
+    safe_ai_payload = dict(payload.ai)
+    safe_ai_payload["profile_path"] = runtime.config.ai.profile_path
+    safe_ai_payload["skills_dir"] = runtime.config.ai.skills_dir
+
     merged_dict = {
         "scheduler": payload.scheduler,
         "sources": payload.sources,
         "filters": payload.filters,
-        "ai": payload.ai,
+        "ai": safe_ai_payload,
         "notifiers": payload.notifiers,
         "storage": runtime.config.storage.model_dump(),
         "daily_summary": payload.daily_summary,

@@ -4,6 +4,7 @@ import {
   BarChart3,
   Briefcase,
   Inbox,
+  LogOut,
   Radar,
   Settings,
   Sparkles,
@@ -16,6 +17,9 @@ interface AppShellProps {
   onNavigate: (nav: NavKey) => void;
   inboxPendingCount?: number;
   activeSkillName?: string;
+  /** 开启登录保护时展示当前登录用户名与退出按钮 */
+  authUsername?: string | null;
+  onLogout?: () => void;
   children: React.ReactNode;
 }
 
@@ -33,6 +37,8 @@ export const AppShell: React.FC<AppShellProps> = ({
   onNavigate,
   inboxPendingCount = 0,
   activeSkillName,
+  authUsername,
+  onLogout,
   children,
 }) => {
   return (
@@ -82,7 +88,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           })}
         </nav>
 
-        <div className="p-4 border-t border-slate-800/80">
+        <div className="p-4 border-t border-slate-800/80 space-y-2.5">
           <div className="rounded-lg bg-slate-900 border border-slate-800 p-3">
             <div className="text-[11px] uppercase tracking-wider text-slate-400 mb-1">
               当前默认提案 Skill
@@ -91,6 +97,20 @@ export const AppShell: React.FC<AppShellProps> = ({
               {activeSkillName || 'bid-proposal'}
             </div>
           </div>
+
+          {onLogout && (
+            <button
+              type="button"
+              onClick={onLogout}
+              className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium text-slate-300 bg-slate-900 hover:bg-slate-800 hover:text-white border border-slate-800 transition-colors cursor-pointer"
+            >
+              <span className="truncate">当前账号：{authUsername || 'admin'}</span>
+              <span className="flex items-center gap-1 text-rose-300 shrink-0">
+                <LogOut className="w-3.5 h-3.5" />
+                退出
+              </span>
+            </button>
+          )}
         </div>
       </aside>
 
@@ -102,11 +122,23 @@ export const AppShell: React.FC<AppShellProps> = ({
           </div>
           <span className="font-semibold tracking-tight">BidScout</span>
         </div>
-        {activeSkillName && (
-          <span className="text-[11px] px-2 py-1 rounded-md bg-slate-800 text-indigo-300 max-w-[170px] truncate">
-            {activeSkillName}
-          </span>
-        )}
+        <div className="flex items-center gap-2">
+          {activeSkillName && (
+            <span className="text-[11px] px-2 py-1 rounded-md bg-slate-800 text-indigo-300 max-w-[140px] truncate">
+              {activeSkillName}
+            </span>
+          )}
+          {onLogout && (
+            <button
+              type="button"
+              onClick={onLogout}
+              title="退出登录"
+              className="p-1.5 rounded-md bg-slate-800 text-slate-300 hover:text-white"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          )}
+        </div>
       </header>
 
       {/* 主内容区 */}

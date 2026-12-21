@@ -2,6 +2,7 @@
 
 from datetime import date
 from pathlib import Path
+import threading
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -24,6 +25,9 @@ router = APIRouter(
     tags=["Radar"],
     dependencies=[Depends(verify_api_auth)],
 )
+
+# 防止前端误连点或并发脚本同时触发多轮抓取任务
+_radar_run_lock = threading.Lock()
 
 
 def _find_latest_log_file(log_dir: str) -> Optional[Path]:
@@ -124,49 +128,57 @@ def trigger_radar_run_once(
     dry_run: bool = Query(default=False, description="演练模式：仅入库去重，不调 AI 也不推送"),
     runtime: AppRuntime = Depends(get_runtime),
 ) -> RadarRunResult:
-    """手动立即触发一轮数据源采集与过滤/AI 分析管道。"""
-    cfg = runtime.config
-    sources = build_sources(cfg)
-    if not sources:
+    """手动立即触发一轮数据源采集与过滤/AI 分析管道（带防并发重入互斥锁）。"""
+    if not _radar_run_lock.acquire(blocking=False):
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="未启用任何数据源，请先在配置中心开启 Freelancer 或 Email IMAP",
+            status_code=status.HTTP_409_CONFLICT,
+            detail="当前已有一轮采集任务正在执行，请稍后再试",
+        )
+    try:
+        cfg = runtime.config
+        sources = build_sources(cfg)
+        if not sources:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="未启用任何数据源，请先在配置中心开启 Freelancer 或 Email IMAP",
+            )
+
+        rule_filter = RuleFilter(cfg.filters)
+        analyzer = (
+            AIJobAnalyzer(cfg.ai, cfg.secrets, usage_recorder=runtime.storage.record_ai_usage)
+            if cfg.ai.enabled
+            else None
+        )
+        notifiers = build_notifiers(cfg)
+        pipeline = RadarPipeline(
+            config=cfg,
+            storage=runtime.storage,
+            rule_filter=rule_filter,
+            analyzer=analyzer,
+            notifiers=notifiers,
+            dry_run=dry_run,
         )
 
-    rule_filter = RuleFilter(cfg.filters)
-    analyzer = (
-        AIJobAnalyzer(cfg.ai, cfg.secrets, usage_recorder=runtime.storage.record_ai_usage)
-        if cfg.ai.enabled
-        else None
-    )
-    notifiers = build_notifiers(cfg)
-    pipeline = RadarPipeline(
-        config=cfg,
-        storage=runtime.storage,
-        rule_filter=rule_filter,
-        analyzer=analyzer,
-        notifiers=notifiers,
-        dry_run=dry_run,
-    )
+        sources_run: list[str] = []
+        stats_by_source: dict[str, dict[str, int]] = {}
+        for source, _ in sources:
+            sources_run.append(source.name)
+            jobs = source.fetch_jobs()
+            if jobs:
+                stats_by_source[source.name] = pipeline.process_batch(jobs)
+            else:
+                stats_by_source[source.name] = {
+                    "total": 0,
+                    "skipped_dup": 0,
+                    "dry_run_saved": 0,
+                    "filtered_l1": 0,
+                    "filtered_ai": 0,
+                    "notified": 0,
+                    "quiet_skipped": 0,
+                    "failed": 0,
+                }
 
-    sources_run: list[str] = []
-    stats_by_source: dict[str, dict[str, int]] = {}
-    for source, _ in sources:
-        sources_run.append(source.name)
-        jobs = source.fetch_jobs()
-        if jobs:
-            stats_by_source[source.name] = pipeline.process_batch(jobs)
-        else:
-            stats_by_source[source.name] = {
-                "total": 0,
-                "skipped_dup": 0,
-                "dry_run_saved": 0,
-                "filtered_l1": 0,
-                "filtered_ai": 0,
-                "notified": 0,
-                "quiet_skipped": 0,
-                "failed": 0,
-            }
-
-    return RadarRunResult(sources_run=sources_run, stats_by_source=stats_by_source)
+        return RadarRunResult(sources_run=sources_run, stats_by_source=stats_by_source)
+    finally:
+        _radar_run_lock.release()
 

@@ -19,7 +19,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", default="config/config.yaml", help="业务配置文件路径")
     parser.add_argument("--env", default=".env", help="环境变量文件路径")
     parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
-    parser.add_argument("--port", type=int, default=8080, help="监听端口（默认 8080）")
+    parser.add_argument("--port", type=int, default=18080, help="监听端口（默认 1080）")
     parser.add_argument("--reload", action="store_true", help="开发模式自动热重载")
     return parser.parse_args()
 

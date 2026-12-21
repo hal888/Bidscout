@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from src.ai.analyzer import AIJobAnalyzer
 from src.api.deps import AppRuntime, get_runtime, verify_api_auth
+from src.api.security import UnsafeUrlError, safe_fetch_public_html
 from src.api.schemas import (
     BidUpdateRequest,
     JobDetailOut,
@@ -280,23 +281,22 @@ def parse_job_url(
                 message=f"Freelancer API 拉取失败（{exc}），可改用下方整页粘贴模式导入。",
             )
 
-    # 4. 其他公开网页：礼貌抓取 HTML 提取标题与正文
+    # 4. 其他公开网页：经 SSRF 校验后礼貌抓取 HTML 提取标题与正文
     platform = "eleduck" if "eleduck.com" in host else "manual"
     try:
-        resp = httpx.get(
+        status_code, final_url, html_text = safe_fetch_public_html(
             raw_url,
             headers={"User-Agent": "BidScout/1.0 (+https://github.com/Bidscout)"},
-            follow_redirects=True,
             timeout=12.0,
         )
-        if resp.status_code != 200:
+        if status_code != 200:
             return ParseUrlResponse(
                 platform=platform,
-                url=raw_url,
+                url=final_url,
                 fetched=False,
-                message=f"目标页面返回 HTTP {resp.status_code}（可能存在访问限制），请直接复制页面文本粘贴到下方导入。",
+                message=f"目标页面返回 HTTP {status_code}（可能存在访问限制），请直接复制页面文本粘贴到下方导入。",
             )
-        soup = BeautifulSoup(resp.text, "html.parser")
+        soup = BeautifulSoup(html_text, "html.parser")
         for tag in soup(["script", "style", "noscript", "nav", "footer", "header"]):
             tag.decompose()
         h1 = soup.find("h1")
@@ -316,6 +316,11 @@ def parse_job_url(
             fetched=bool(clean_body),
             message="已自动提取网页标题与正文，请核对后点击导入！" if clean_body else "未提取到有效正文，请手动粘贴。",
         )
+    except UnsafeUrlError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"链接未通过安全校验: {exc}",
+        ) from exc
     except Exception as exc:
         return ParseUrlResponse(
             platform=platform,

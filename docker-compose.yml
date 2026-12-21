@@ -1,14 +1,56 @@
 services:
+  # 1. 后台定时采集、AI 分析与推送服务（不暴露任何入站端口）
   bidscout:
     build: .
     container_name: bidscout
     restart: unless-stopped
+    command: ["python", "-m", "src.main"]
     env_file:
       - .env
     volumes:
-      # 挂载配置与个人简历画像，修改规则无需重新构建镜像
+      # 挂载配置、个人画像与竞标 Skill（只读挂载，防止异常修改）
       - ./config:/app/config:ro
+      - ./.agents/skills:/app/.agents/skills:ro
       # 持久化 SQLite 数据库与日志文件
       - ./data:/app/data
     environment:
       - TZ=Asia/Shanghai
+    cpus: 0.5
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # 2. Web 控制台与 REST API 服务（仅绑定宿主机回环，由宿主机 Nginx 统一反代）
+  bidscout-web:
+    build: .
+    container_name: bidscout-web
+    restart: unless-stopped
+    command: ["python", "-m", "src.web", "--host", "0.0.0.0", "--port", "8080"]
+    ports:
+      # 仅监听 127.0.0.1，避免直接裸露到公网；若 18080 被占用可修改左侧宿主机端口
+      - "127.0.0.1:18080:8080"
+    env_file:
+      - .env
+    volumes:
+      # Web 端支持在线修改 config.yaml、profile.md 与 Skill 文档，因此需可写挂载
+      - ./config:/app/config
+      - ./.agents/skills:/app/.agents/skills
+      - ./data:/app/data
+    environment:
+      - TZ=Asia/Shanghai
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/v1/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    cpus: 0.5
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

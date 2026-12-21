@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 
 from src.ai.analyzer import list_available_skills
 from src.api.deps import AppRuntime, get_runtime, verify_api_auth
+from src.api.security import is_path_within
 from src.api.schemas import (
     ActiveSkillUpdateRequest,
     MarkdownDocOut,
@@ -73,7 +74,8 @@ def set_active_skill(
     """切换当前默认竞标 Skill，并持久化写回 config.yaml。"""
     target = payload.proposal_skill.strip()
     available = list_available_skills(runtime.config.ai.skills_dir)
-    if target not in available and not Path(target).is_file():
+    # 安全加固：仅允许从已扫描的可用 Skill 白名单中选择，禁止传入任意宿主机文件路径
+    if target not in available:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"未找到竞标 Skill '{target}'，可用列表: {available}",
@@ -105,7 +107,7 @@ def _resolve_safe_skill_file(skills_dir: str, skill_name: str) -> Path:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="非法 Skill 名称")
     root = Path(skills_dir).resolve()
     target = (root / clean_name / "SKILL.md").resolve()
-    if not str(target).startswith(str(root)):
+    if not is_path_within(target, root):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="非法 Skill 路径")
     if not target.is_file():
         raise HTTPException(

@@ -11,13 +11,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from src.api.deps import AppRuntime
-from src.api.routes import analytics, config as config_routes, jobs, radar, skills
+from src.api.routes import analytics, auth, config as config_routes, jobs, radar, skills
+from src.api.security import is_path_within, is_production_env
 from src.config import AppConfig, load_config
 from src.storage import JobStorage
 
@@ -49,11 +50,22 @@ def create_app(
         if owns_storage:
             app_instance.state.runtime.storage.close()
 
+    # 生产模式下关闭 Swagger / ReDoc / OpenAPI 文档端点，避免对外暴露接口结构
+    prod_mode = is_production_env()
+    enable_docs = not prod_mode or os.getenv("BIDSCOUT_ENABLE_DOCS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
     app = FastAPI(
         title="BidScout API",
         version="1.0.0",
         description="BidScout 接单雷达多端统一 REST API（支持 Web / PWA / 移动端 / 桌面端）",
         lifespan=lifespan,
+        docs_url="/docs" if enable_docs else None,
+        redoc_url="/redoc" if enable_docs else None,
+        openapi_url="/openapi.json" if enable_docs else None,
     )
     app.state.runtime = AppRuntime(
         config=app_config,
@@ -61,46 +73,68 @@ def create_app(
         storage=app_storage,
     )
 
-    # 配置 CORS，支持本地 Vite 开发服务器及未来 Capacitor / 独立域名客户端调用
-    raw_origins = os.getenv(
-        "BIDSCOUT_CORS_ORIGINS",
-        "http://localhost:5173,http://127.0.0.1:5173,capacitor://localhost,http://localhost",
+    # 配置 CORS：生产环境默认仅放行显式配置的域名，不再放行任意浏览器扩展正则
+    default_origins = (
+        ""
+        if prod_mode
+        else "http://localhost:5173,http://127.0.0.1:5173,capacitor://localhost,http://localhost"
     )
+    raw_origins = os.getenv("BIDSCOUT_CORS_ORIGINS", default_origins)
     allow_origins = [origin.strip() for origin in raw_origins.split(",") if origin.strip()]
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=allow_origins,
-        allow_origin_regex=r"^(chrome-extension|moz-extension)://.*$",
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    allow_ext_cors = os.getenv(
+        "BIDSCOUT_ALLOW_EXTENSION_CORS",
+        "false" if prod_mode else "true",
+    ).strip().lower() in {"1", "true", "yes"}
+    origin_regex = r"^(chrome-extension|moz-extension)://.*$" if allow_ext_cors else None
+
+    if allow_origins or origin_regex:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=allow_origins,
+            allow_origin_regex=origin_regex,
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["Content-Type", "Authorization", "X-API-Key"],
+        )
+
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next):
+        """统一注入基础安全响应头，降低点击劫持、MIME 嗅探与 Referer 泄露风险。"""
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        return response
 
     @app.get("/api/v1/health", tags=["System"])
     def health_check() -> dict[str, str]:
         """健康检查接口，供容器探针与客户端连通性检测使用。"""
         return {"status": "ok", "service": "bidscout-api"}
 
-    # 注册版本化业务路由
+    # 注册认证与版本化业务路由
+    app.include_router(auth.router)
     app.include_router(jobs.router)
     app.include_router(analytics.router)
     app.include_router(skills.router)
     app.include_router(config_routes.router)
     app.include_router(radar.router)
 
-    # 生产态托管前端 SPA（仅当 web/dist 已构建时启用，不影响纯 API 使用）
-    dist_path = Path(web_dist_dir)
-    if dist_path.is_dir() and (dist_path / "index.html").is_file():
+    # 生产态托管前端 SPA（仅当 web/dist 已构建时启用，严格防御路径穿越）
+    dist_path = Path(web_dist_dir).resolve()
+    index_file = dist_path / "index.html"
+    if dist_path.is_dir() and index_file.is_file():
         assets_dir = dist_path / "assets"
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
         @app.get("/{full_path:path}", include_in_schema=False)
         def serve_spa(full_path: str):
-            candidate = dist_path / full_path
-            if full_path and candidate.is_file():
-                return FileResponse(str(candidate))
-            return FileResponse(str(dist_path / "index.html"))
+            # 严格校验目标文件路径必须位于 dist_path 目录内，防止 ../../.env 目录穿越
+            if full_path:
+                candidate = dist_path / full_path
+                if is_path_within(candidate, dist_path) and candidate.is_file():
+                    return FileResponse(str(candidate.resolve()))
+            return FileResponse(str(index_file))
 
     return app
 
