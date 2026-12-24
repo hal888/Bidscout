@@ -78,7 +78,13 @@ function buildHeaders() {
 }
 
 async function loadSettings() {
-  const stored = await chrome.storage.local.get(['serverUrl', 'apiKey', 'notifyHighScore']);
+  const stored = await chrome.storage.local.get([
+    'serverUrl',
+    'apiKey',
+    'notifyHighScore',
+    'autoWatchConfig',
+    'autoWatchStatus',
+  ]);
   serverConfig.serverUrl = (stored.serverUrl || DEFAULT_SERVER_URL).replace(/\/$/, '');
   serverConfig.apiKey = (stored.apiKey || '').trim();
   $('serverUrlInput').value = serverConfig.serverUrl;
@@ -86,13 +92,31 @@ async function loadSettings() {
   // 默认开启高分同步推送，并记住用户上次的勾选偏好
   $('notifyHighScoreCheckbox').checked =
     stored.notifyHighScore === undefined ? true : Boolean(stored.notifyHighScore);
+
+  // 回显自动巡检配置与最近巡检状态
+  const aw = {
+    enabled: false,
+    intervalMinutes: 20,
+    urls: ['https://www.yuanjisong.com/job'],
+    ...(stored.autoWatchConfig || {}),
+  };
+  $('autoWatchEnabled').checked = Boolean(aw.enabled);
+  $('autoWatchInterval').value = String(aw.intervalMinutes || 20);
+  $('autoWatchUrls').value = (aw.urls || []).join('\n');
+  $('toggleAutoWatchBtn').classList.toggle('is-active', Boolean(aw.enabled));
+  if (stored.autoWatchStatus && stored.autoWatchStatus.summary) {
+    $('autoWatchStatusText').textContent = stored.autoWatchStatus.summary;
+  }
 }
 
 async function loadSkills() {
   const select = $('skillSelect');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
   try {
     const res = await fetch(`${serverConfig.serverUrl}/api/v1/skills`, {
       headers: buildHeaders(),
+      signal: controller.signal,
     });
     if (!res.ok) return;
     const data = await res.json();
@@ -110,7 +134,9 @@ async function loadSkills() {
       select.appendChild(opt);
     });
   } catch {
-    // 服务暂未启动时保持默认下拉选项
+    // 服务暂未启动或超时时保持默认下拉选项
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -219,333 +245,14 @@ async function extractActiveTab() {
       return;
     }
 
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      files: ['extractors.js'],
+    });
     const results = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      func: () => {
-        const host = (location.hostname || '').toLowerCase();
-        const origin = location.origin || '';
-
-        const toAbsUrl = (href) => {
-          if (!href) return '';
-          try {
-            return new URL(href, origin).href;
-          } catch {
-            return '';
-          }
-        };
-
-        // 1. 猿急送多项目列表页识别器（匹配 /job 或包含多个「人已投递 / ¥」卡片的列表页）
-        if (host.includes('yuanjisong.com')) {
-          const cards = [];
-          const seenKeys = new Set();
-
-          // 通过查找包含「人已投递」或「¥xxx元」的卡片根节点，兼容不同前端样式版本
-          const allDivs = Array.from(document.querySelectorAll('div, li, article, section'));
-          const candidateCards = allDivs.filter((el) => {
-            const txt = (el.innerText || '').trim();
-            if (txt.length < 40 || txt.length > 2200) return false;
-            const hasPrice = /¥\s*\d+/.test(txt);
-            const hasBid = /\d+\s*人已投递/.test(txt);
-            const hasDesc = txt.includes('描述：') || txt.includes('工时：') || txt.includes('项目制');
-            if (!(hasPrice && (hasBid || hasDesc))) return false;
-            // 确保只取最内层独立项目卡片（不含多个价格块）
-            const priceMatches = txt.match(/¥\s*\d+/g) || [];
-            return priceMatches.length === 1;
-          });
-
-          // 剔除父子嵌套中多余的外层容器，保留最紧凑的卡片节点
-          const leafCards = candidateCards.filter(
-            (el) => !candidateCards.some((other) => other !== el && el.contains(other))
-          );
-
-          for (const card of leafCards) {
-            const rawText = (card.innerText || '').trim();
-            const lines = rawText
-              .split('\n')
-              .map((l) => l.trim())
-              .filter(Boolean);
-            if (!lines.length) continue;
-
-            // 提取详情链接（优先匹配 /job/ 数字链接）
-            const links = Array.from(card.querySelectorAll('a[href]'));
-            let detailUrl = '';
-            let linkTitle = '';
-            for (const a of links) {
-              const abs = toAbsUrl(a.getAttribute('href'));
-              if (/\/job\/\d+/i.test(abs)) {
-                detailUrl = abs;
-                const t = (a.innerText || '').trim();
-                if (t.length >= 2 && !/投递|已完成|查看/.test(t)) {
-                  linkTitle = t;
-                }
-                break;
-              }
-            }
-
-            const title =
-              linkTitle ||
-              lines.find(
-                (l) =>
-                  l.length >= 2 &&
-                  !/^\d+\s*人已投递$/.test(l) &&
-                  !/^¥\s*\d+/.test(l) &&
-                  !/^(项目制|工时|描述：|投递职位|已完成)/.test(l)
-              ) ||
-              lines[0];
-
-            const budgetMatch = rawText.match(/¥\s*\d+(?:\.\d+)?\s*元?/);
-            const budgetText = budgetMatch ? budgetMatch[0].replace(/\s+/g, '') : '';
-
-            const bidMatch = rawText.match(/(\d+)\s*人已投递/);
-            const bidCount = bidMatch ? parseInt(bidMatch[1], 10) : null;
-
-            const closed =
-              /(?:^|\n)\s*(?:已完成|已关闭|已结束|暂停招募)\s*(?:$|\n)/.test(rawText) ||
-              Array.from(card.querySelectorAll('button, a, span')).some((el) =>
-                /^(已完成|已关闭|已结束)$/.test((el.innerText || '').trim())
-              );
-
-            const key = detailUrl || `${title}|${budgetText}`;
-            if (seenKeys.has(key)) continue;
-            seenKeys.add(key);
-
-            const skills = ['猿急送'];
-            if (rawText.includes('全国远程') || rawText.includes('远程')) skills.push('远程');
-            if (rawText.includes('项目制')) skills.push('项目制');
-
-            cards.push({
-              platform: 'yuanjisong',
-              title: title.slice(0, 180),
-              description: rawText.slice(0, 3000),
-              url: detailUrl || location.href,
-              budget_text: budgetText,
-              bid_count: bidCount,
-              client_country: '中国',
-              skills,
-              closed,
-            });
-          }
-
-          if (cards.length >= 2) {
-            return {
-              title: document.title || '猿急送项目列表',
-              text: (document.body.innerText || '').trim().slice(0, 6500),
-              skills: ['猿急送'],
-              clientCountry: '中国',
-              structured: true,
-              batchItems: cards.slice(0, 40),
-            };
-          }
-        }
-
-        // 2. Upwork 列表页识别器（兼容 Find Work 首页 Best matches / Most recent 与搜索结果页）
-        if (host.includes('upwork.com')) {
-          // 策略 A：显式 Upwork 卡片容器（覆盖新版 air3-card-section、job_feed_tile 与经典 JobTile）
-          let tiles = Array.from(
-            document.querySelectorAll(
-              'article[data-test="JobTile"], section[data-test="JobTile"], section[data-ev-sublocation*="job_feed"], section.job-tile, div[data-test="job-tile-list"] > section, div[data-test="job-tile-list"] > article, section.air3-card-section'
-            )
-          ).filter((el) => {
-            const txt = (el.innerText || '').trim();
-            if (txt.length < 60 || txt.length > 4000) return false;
-            return (
-              /Posted\s+/i.test(txt) ||
-              /Proposals\s*:/i.test(txt) ||
-              Boolean(el.querySelector('a[href*="/jobs/"]'))
-            );
-          });
-
-          // 策略 B：兜底通过页面叶节点特征（同时含 Posted 与 Hourly/Fixed/Proposals）自动定位卡片
-          if (tiles.length < 2) {
-            const allBlocks = Array.from(document.querySelectorAll('section, article, li, div'));
-            const candidates = allBlocks.filter((el) => {
-              const txt = (el.innerText || '').trim();
-              if (txt.length < 80 || txt.length > 3500) return false;
-              const postedMatches = txt.match(/\bPosted\s+(?:\d+\s+\w+\s+ago|yesterday|just now)/gi) || [];
-              if (postedMatches.length !== 1) return false;
-              return /(?:Hourly|Fixed[- ]price|Est\.\s*budget|Proposals\s*:|Payment\s+(?:verified|unverified))/i.test(txt);
-            });
-            tiles = candidates.filter(
-              (el) => !candidates.some((other) => other !== el && el.contains(other))
-            );
-          }
-
-          // 剔除父子嵌套的外层容器
-          tiles = tiles.filter((el) => !tiles.some((other) => other !== el && el.contains(other)));
-
-          const parseProposalsCount = (txt) => {
-            if (/Proposals\s*:\s*Less than 5/i.test(txt)) return 3;
-            const rangeM = txt.match(/Proposals\s*:\s*(\d+)\s*to\s*(\d+)/i);
-            if (rangeM) return Math.round((parseInt(rangeM[1], 10) + parseInt(rangeM[2], 10)) / 2);
-            const plusM = txt.match(/Proposals\s*:\s*(\d+)\s*\+/i);
-            if (plusM) return parseInt(plusM[1], 10);
-            const numM = txt.match(/Proposals\s*:\s*(\d+)/i);
-            if (numM) return parseInt(numM[1], 10);
-            return null;
-          };
-
-          if (tiles.length >= 2) {
-            const cards = [];
-            const seen = new Set();
-            for (const tile of tiles) {
-              const rawText = (tile.innerText || '').trim();
-              const lines = rawText
-                .split('\n')
-                .map((l) => l.trim())
-                .filter(Boolean);
-
-              // 提取标题：优先取 /jobs/ 链接或 h2/h3/h4，兜底取 Posted 之后的第一个正文标题行
-              const link = tile.querySelector('a[href*="/jobs/"]');
-              const headingEl = tile.querySelector('h2, h3, h4, [data-test="job-tile-title"]');
-              let title =
-                (link && link.innerText ? link.innerText.trim() : '') ||
-                (headingEl && headingEl.innerText ? headingEl.innerText.trim() : '');
-              if (!title) {
-                title =
-                  lines.find(
-                    (l) =>
-                      l.length >= 6 &&
-                      !/^Posted\s+/i.test(l) &&
-                      !/^(Hourly|Fixed|Proposals|Payment|Est\.|more$|less$|Hiring Now|Apply now)/i.test(l)
-                  ) || '';
-              }
-              if (!title) continue;
-
-              // 提取详情链接（支持 a[href*="/jobs/"] 或 data-ev-job-uid）
-              let detailUrl = link ? toAbsUrl(link.getAttribute('href')) : '';
-              if (!detailUrl) {
-                const jobUid =
-                  tile.getAttribute('data-ev-job-uid') ||
-                  tile.getAttribute('data-job-uid') ||
-                  '';
-                if (jobUid) {
-                  detailUrl = `https://www.upwork.com/jobs/~02${jobUid}`;
-                }
-              }
-
-              const dedupKey = detailUrl || title.toLowerCase();
-              if (seen.has(dedupKey)) continue;
-              seen.add(dedupKey);
-
-              const budgetMatch =
-                rawText.match(/Hourly:\s*\$[\d,.]+(?:\s*[-–—]\s*\$[\d,.]+)?/i) ||
-                rawText.match(/(?:Est\.\s*budget|Fixed[- ]price)[^•\n]{0,20}\$[\d,.]+(?:\s*[-–—]\s*\$[\d,.]+)?/i) ||
-                rawText.match(/\$[\d,.]+(?:\s*[-–—]\s*\$[\d,.]+)?(?:\/hr)?/i);
-
-              const skillNodes = Array.from(
-                tile.querySelectorAll(
-                  '[data-test="token"], [data-test="attr-item"], button[data-test="token"], a.air3-token, span.air3-token, button.air3-token'
-                )
-              );
-              const skills = Array.from(
-                new Set(
-                  skillNodes
-                    .map((n) => (n.innerText || '').trim())
-                    .filter((s) => s.length > 0 && s.length <= 40)
-                )
-              ).slice(0, 12);
-
-              const countryEl = tile.querySelector(
-                '[data-test="client-country"], [data-test="location"], [data-test="job-location"]'
-              );
-              let clientCountry = countryEl && countryEl.innerText ? countryEl.innerText.trim() : '';
-              if (!clientCountry) {
-                const spentCountry = rawText.match(/\$[\d.]+[KMB]?\+?\s*spent\s+([A-Za-z][A-Za-z\s]{1,28})/i);
-                if (spentCountry) clientCountry = spentCountry[1].split('\n')[0].trim();
-              }
-
-              cards.push({
-                platform: 'upwork',
-                title: title.slice(0, 200),
-                description: rawText.slice(0, 3000),
-                url: detailUrl || location.href,
-                budget_text: budgetMatch ? budgetMatch[0].trim() : '',
-                bid_count: parseProposalsCount(rawText),
-                client_country: clientCountry,
-                skills,
-                closed: false,
-              });
-            }
-            if (cards.length >= 2) {
-              return {
-                title: document.title || 'Upwork 项目列表',
-                text: (document.body.innerText || '').trim().slice(0, 6500),
-                skills: [],
-                clientCountry: '',
-                structured: true,
-                batchItems: cards.slice(0, 40),
-              };
-            }
-          }
-        }
-
-        // 3. 小红书笔记详情页定向 DOM 结构化提取（零封号，支持标题/正文/话题标签/作者/IP属地）
-        if (host.includes('xiaohongshu.com')) {
-          const pickText = (selectors) => {
-            for (const sel of selectors) {
-              const el = document.querySelector(sel);
-              if (el && el.innerText && el.innerText.trim()) {
-                return el.innerText.trim();
-              }
-            }
-            return '';
-          };
-
-          const noteTitle = pickText(['#detail-title', '.note-content .title', 'div.title']);
-          const noteDesc = pickText(['#detail-desc', '.note-content .desc', '.note-text']);
-          const author = pickText(['.author-wrapper .username', '.user-name', '.author-name']);
-          const dateLoc = pickText(['.bottom-container .date', '.note-content .date', '.date']);
-
-          const tagEls = Array.from(
-            document.querySelectorAll('#detail-desc a.tag, .note-content a.tag, a[id="hash-tag"]')
-          );
-          const tags = Array.from(
-            new Set(
-              tagEls
-                .map((el) => (el.innerText || '').replace(/^#/, '').trim())
-                .filter((t) => t.length > 0 && t.length <= 32)
-            )
-          ).slice(0, 10);
-
-          let ipLocation = '';
-          if (dateLoc) {
-            const parts = dateLoc.split(/\s+/).filter(Boolean);
-            const lastPart = parts[parts.length - 1] || '';
-            if (lastPart && !/\d/.test(lastPart) && lastPart.length <= 12) {
-              ipLocation = lastPart;
-            }
-          }
-
-          if (noteTitle || noteDesc) {
-            const lines = [];
-            if (author) lines.push(`作者：${author}`);
-            if (dateLoc) lines.push(`发布与属地：${dateLoc}`);
-            if (noteTitle) lines.push(`标题：${noteTitle}`);
-            if (noteDesc) lines.push(`正文：\n${noteDesc}`);
-            return {
-              title: noteTitle || noteDesc.split('\n')[0].slice(0, 80) || document.title || '',
-              text: lines.join('\n').slice(0, 6500),
-              skills: ['小红书', ...tags],
-              clientCountry: ipLocation,
-              structured: true,
-              batchItems: [],
-            };
-          }
-        }
-
-        // 4. 通用单页文本提取
-        const h1 = document.querySelector('h1');
-        const heading = h1 && h1.innerText ? h1.innerText.trim() : '';
-        const bodyText = (document.body && document.body.innerText ? document.body.innerText : '').trim();
-        return {
-          title: heading || document.title || '',
-          text: bodyText.slice(0, 6500),
-          skills: [],
-          clientCountry: '',
-          structured: false,
-          batchItems: [],
-        };
-      },
+      func: () =>
+        typeof window.__bidscoutExtractPage === 'function' ? window.__bidscoutExtractPage() : null,
     });
 
     const extracted = results && results[0] && results[0].result ? results[0].result : null;
@@ -626,8 +333,10 @@ async function handleBatchImport() {
 
   btn.disabled = true;
   btn.textContent = `⏳ 正在批量提交 ${chosen.length} 条项目...`;
-  hideStatus();
   $('resultPanel').classList.add('hidden');
+  $('batchResultCard').classList.add('hidden');
+  showStatus('info', `⏳ 正在向 ${serverConfig.serverUrl} 提交 ${chosen.length} 条项目（自动去重中）...`);
+  $('statusBox').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 
   try {
     const res = await fetch(`${serverConfig.serverUrl}/api/v1/jobs/import-batch`, {
@@ -654,12 +363,40 @@ async function handleBatchImport() {
     }
 
     const data = await res.json();
-    showStatus('success', `✅ ${data.message}`);
+    hideStatus();
+
+    const accepted = Number(data.accepted || 0);
+    const skipped = Number(data.skipped_dup || 0);
+    const total = Number(data.total || chosen.length);
+
+    $('batchStatTotal').textContent = String(total);
+    $('batchStatAccepted').textContent = String(accepted);
+    $('batchStatSkipped').textContent = String(skipped);
+    $('batchDashboardLink').href = serverConfig.serverUrl;
+
+    if (accepted === 0) {
+      $('batchResultTitle').textContent = 'ℹ️ 所选项目均已入库（已自动去重）';
+      $('batchResultDesc').textContent =
+        '本次勾选的项目此前都已同步到 BidScout，未产生重复记录与额外 AI Token 消耗。';
+    } else if (data.async_processing) {
+      $('batchResultTitle').textContent = `✅ 已接收 ${accepted} 条新项目，正在后台 AI 精筛`;
+      $('batchResultDesc').textContent = notifyHighScore
+        ? '系统正在后台执行「L1 规则初筛 → L2 省 Token 打分 → 高分单生成提案」，命中高分阈值的项目将在 10–30 秒内自动推送到群机器人并展示在工作台。'
+        : '系统正在后台执行「L1 规则初筛 → L2 省 Token 打分 → 高分单生成提案」，约 10–30 秒后可在工作台查看完整结果。';
+    } else {
+      $('batchResultTitle').textContent = `✅ 已成功入库 ${accepted} 条新项目`;
+      $('batchResultDesc').textContent = '项目已直接保存到 BidScout 数据库，点击右上角即可前往工作台查看。';
+    }
+
+    const card = $('batchResultCard');
+    card.classList.remove('hidden');
+    card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   } catch (err) {
     showStatus(
       'error',
-      `批量导入失败：${err.message || err}。请确认服务地址与 API Key 正确（${serverConfig.serverUrl}）`
+      `❌ 批量导入失败：${err.message || err}。请点击右上角 ⚙️ 核对服务地址（${serverConfig.serverUrl}）与 API Key 是否正确。`
     );
+    $('statusBox').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   } finally {
     updateClipButtonLabel();
   }
@@ -741,12 +478,107 @@ async function handleClipAndImport() {
   }
 }
 
-document.addEventListener('DOMContentLoaded', async () => {
-  await loadSettings();
-  await Promise.all([loadSkills(), extractActiveTab()]);
+document.addEventListener('DOMContentLoaded', () => {
+  // 1. 优先同步绑定全部交互事件，避免被异步网络请求或页面提取阻塞导致点击无响应
+  $('toggleAutoWatchBtn').addEventListener('click', () => {
+    $('autoWatchPanel').classList.toggle('hidden');
+    $('settingsPanel').classList.add('hidden');
+  });
 
   $('toggleSettingsBtn').addEventListener('click', () => {
     $('settingsPanel').classList.toggle('hidden');
+    $('autoWatchPanel').classList.add('hidden');
+  });
+
+  $('saveAutoWatchBtn').addEventListener('click', async () => {
+    const saveBtn = $('saveAutoWatchBtn');
+    const enabled = $('autoWatchEnabled').checked;
+    const intervalMinutes = Math.max(10, Math.min(240, Number($('autoWatchInterval').value) || 20));
+    const urls = ($('autoWatchUrls').value || '')
+      .split(/\r?\n/)
+      .map((u) => u.trim())
+      .filter((u) => /^https?:\/\//i.test(u));
+
+    const nextCfg = {
+      enabled,
+      intervalMinutes,
+      urls,
+      applyL1: $('batchL1Checkbox').checked,
+      notifyHighScore: $('notifyHighScoreCheckbox').checked,
+    };
+
+    saveBtn.disabled = true;
+    saveBtn.textContent = '保存中...';
+    $('autoWatchStatusText').textContent = '⏳ 正在保存巡检配置...';
+
+    try {
+      // 先本地持久化配置，再通知 Service Worker 更新定时闹钟
+      await chrome.storage.local.set({ autoWatchConfig: nextCfg });
+      const resp = await chrome.runtime.sendMessage({
+        type: 'SAVE_AUTO_WATCH',
+        config: nextCfg,
+      });
+      $('toggleAutoWatchBtn').classList.toggle('is-active', Boolean(enabled));
+      const okMsg = enabled
+        ? `✅ 已保存并开启自动巡检（每 ${intervalMinutes} 分钟 + 随机抖动，共 ${urls.length} 个列表页）`
+        : '✅ 已保存配置（自动巡检当前为关闭状态）';
+      const finalMsg = resp && resp.ok ? okMsg : '⚠️ 配置已保存，但后台闹钟未确认，请刷新插件后重试。';
+      $('autoWatchStatusText').textContent = finalMsg;
+      showStatus(resp && resp.ok ? 'success' : 'error', finalMsg);
+    } catch (err) {
+      const errMsg = `❌ 后台巡检服务未就绪：${err && err.message ? err.message : err}（请到 chrome://extensions/ 刷新插件）`;
+      $('autoWatchStatusText').textContent = errMsg;
+      showStatus('error', errMsg);
+    } finally {
+      saveBtn.disabled = false;
+      saveBtn.textContent = '保存巡检设置';
+    }
+  });
+
+  $('runAutoWatchNowBtn').addEventListener('click', async () => {
+    const runBtn = $('runAutoWatchNowBtn');
+    const urls = ($('autoWatchUrls').value || '')
+      .split(/\r?\n/)
+      .map((u) => u.trim())
+      .filter((u) => /^https?:\/\//i.test(u));
+
+    if (!urls.length) {
+      const warn = '⚠️ 请先在上方填写至少 1 个以 http:// 或 https:// 开头的列表页 URL。';
+      $('autoWatchStatusText').textContent = warn;
+      showStatus('error', warn);
+      return;
+    }
+
+    runBtn.disabled = true;
+    runBtn.textContent = '⏳ 后台巡检中...';
+    $('autoWatchStatusText').textContent = `⏳ 正在后台静默打开 ${urls.length} 个列表页提取项目（约 5–10 秒）...`;
+    showStatus('info', `⏳ 已启动后台巡检（共 ${urls.length} 个页面），请稍候...`);
+
+    try {
+      const nextCfg = {
+        enabled: $('autoWatchEnabled').checked,
+        intervalMinutes: Math.max(10, Math.min(240, Number($('autoWatchInterval').value) || 20)),
+        urls,
+        applyL1: $('batchL1Checkbox').checked,
+        notifyHighScore: $('notifyHighScoreCheckbox').checked,
+      };
+      await chrome.storage.local.set({ autoWatchConfig: nextCfg });
+      await chrome.runtime.sendMessage({
+        type: 'SAVE_AUTO_WATCH',
+        config: nextCfg,
+      });
+      const resp = await chrome.runtime.sendMessage({ type: 'RUN_AUTO_WATCH_NOW' });
+      const msg = (resp && resp.message) || '后台巡检完成';
+      $('autoWatchStatusText').textContent = msg;
+      showStatus(resp && resp.ok ? 'success' : 'error', msg);
+    } catch (err) {
+      const errText = `❌ 巡检触发失败：${err && err.message ? err.message : err}（请先到 chrome://extensions/ 刷新插件）`;
+      $('autoWatchStatusText').textContent = errText;
+      showStatus('error', errText);
+    } finally {
+      runBtn.disabled = false;
+      runBtn.textContent = '▶ 立即巡检一次';
+    }
   });
 
   $('saveSettingsBtn').addEventListener('click', async () => {
@@ -802,5 +634,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     setTimeout(() => {
       btn.textContent = '📋 一键复制';
     }, 1800);
+  });
+
+  // 2. 后台加载配置、Skill 列表与当前标签页内容（不阻塞按钮交互）
+  loadSettings().then(() => {
+    loadSkills();
+    extractActiveTab();
   });
 });

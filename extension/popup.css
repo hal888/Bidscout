@@ -421,3 +421,82 @@ textarea {
   color: #94a3b8;
   font-weight: 600;
 }
+
+/* 顶部按钮组与自动巡检面板样式 */
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.icon-btn.is-active {
+  border-color: #10b981;
+  background: #ecfdf5;
+}
+
+.auto-watch-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.grow {
+  flex: 1;
+}
+
+/* 批量导入友好结果卡片样式 */
+.batch-result-card {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+}
+
+.batch-result-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #166534;
+}
+
+.batch-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.stat-pill {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.stat-pill .stat-label {
+  font-size: 10px;
+  color: #64748b;
+}
+
+.stat-pill strong {
+  font-size: 14px;
+  color: #0f172a;
+}
+
+.stat-pill-green {
+  border-color: #86efac;
+  background: #dcfce7;
+}
+
+.stat-pill-green strong {
+  color: #15803d;
+}
+
+.stat-pill-muted strong {
+  color: #64748b;
+}
+
+.batch-result-desc {
+  font-size: 11px;
+  line-height: 1.5;
+  color: #334155;
+}

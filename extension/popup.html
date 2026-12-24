@@ -15,8 +15,35 @@
             <div class="subtitle">一键导入当前页面并生成提案</div>
           </div>
         </div>
-        <button id="toggleSettingsBtn" class="icon-btn" title="服务地址与密钥设置">⚙️</button>
+        <div class="header-actions">
+          <button id="toggleAutoWatchBtn" class="icon-btn" title="后台定时自动巡检设置">⏰</button>
+          <button id="toggleSettingsBtn" class="icon-btn" title="服务地址与密钥设置">⚙️</button>
+        </div>
       </header>
+
+      <!-- 可折叠后台定时自动巡检配置 -->
+      <section id="autoWatchPanel" class="card hidden">
+        <div class="meta-row">
+          <span class="badge badge-indigo">⏰ 后台定时自动巡检（免手动点击）</span>
+          <label class="checkbox-inline">
+            <input id="autoWatchEnabled" type="checkbox" />
+            <span>开启</span>
+          </label>
+        </div>
+        <div class="field">
+          <label for="autoWatchInterval">巡检间隔（分钟，10–240，自动附带 0–3 分钟随机抖动）</label>
+          <input id="autoWatchInterval" type="number" min="10" max="240" value="20" />
+        </div>
+        <div class="field">
+          <label for="autoWatchUrls">巡检列表页 URL（每行一个，后台静默打开提取后自动关闭）</label>
+          <textarea id="autoWatchUrls" rows="3" placeholder="https://www.yuanjisong.com/job&#10;https://www.upwork.com/nx/find-work/most-recent"></textarea>
+        </div>
+        <div class="auto-watch-actions">
+          <button id="saveAutoWatchBtn" class="btn btn-secondary btn-sm grow" type="button">保存巡检设置</button>
+          <button id="runAutoWatchNowBtn" class="btn btn-primary btn-sm grow" type="button">▶ 立即巡检一次</button>
+        </div>
+        <div id="autoWatchStatusText" class="muted">尚未运行自动巡检</div>
+      </section>
 
       <!-- 可折叠服务地址配置 -->
       <section id="settingsPanel" class="card hidden">
@@ -86,6 +113,29 @@
 
       <!-- 状态与错误提示 -->
       <div id="statusBox" class="status hidden"></div>
+
+      <!-- 批量导入友好结果卡片 -->
+      <section id="batchResultCard" class="card batch-result-card hidden">
+        <div class="result-header">
+          <span id="batchResultTitle" class="batch-result-title">✅ 批量导入已接收</span>
+          <a id="batchDashboardLink" class="link" target="_blank" rel="noreferrer">打开工作台 →</a>
+        </div>
+        <div class="batch-stats-grid">
+          <div class="stat-pill">
+            <span class="stat-label">本次提交</span>
+            <strong id="batchStatTotal">0</strong>
+          </div>
+          <div class="stat-pill stat-pill-green">
+            <span class="stat-label">新增入库</span>
+            <strong id="batchStatAccepted">0</strong>
+          </div>
+          <div class="stat-pill stat-pill-muted">
+            <span class="stat-label">重复跳过</span>
+            <strong id="batchStatSkipped">0</strong>
+          </div>
+        </div>
+        <div id="batchResultDesc" class="batch-result-desc"></div>
+      </section>
 
       <!-- 导入成功结果区 -->
       <section id="resultPanel" class="card hidden">

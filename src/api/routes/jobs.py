@@ -2,6 +2,7 @@
 
 import hashlib
 import re
+import time
 from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import unquote, urlparse
@@ -486,7 +487,14 @@ def _run_batch_import_pipeline(
     后台异步执行批量导入的两阶段省 Token 管道（L1 初筛 → L2a 批量快筛 → L2b 仅高分单写提案），
     避免列表页一次导入 10-30 条时阻塞 HTTP 请求触发 Nginx 504 超时。
     """
-    cfg = runtime.config
+    from src.config import load_config
+
+    try:
+        # 实时同步磁盘最新配置与机器人凭证，防止手动改过 config.yaml 后 Web 进程内存陈旧
+        cfg = load_config(config_path=runtime.config_path)
+    except Exception:
+        cfg = runtime.config
+
     explicit_skill = (proposal_skill or "").strip()
     if explicit_skill:
         ai_cfg = cfg.ai.model_copy(update={"proposal_skill": explicit_skill})
@@ -504,6 +512,15 @@ def _run_batch_import_pipeline(
     )
     rule_filter = RuleFilter(cfg.filters) if apply_l1_filter else None
     notifiers = build_notifiers(cfg) if notify_high_score else []
+    logger.info(
+        f"[BatchImport] 开始后台处理 {len(jobs_with_budget)} 条新项目 | "
+        f"notify_high_score={notify_high_score} | 已启用推送渠道={[n.name for n in notifiers]} | "
+        f"min_push_score={cfg.ai.min_push_score}"
+    )
+    if notify_high_score and not notifiers:
+        logger.warning(
+            "[BatchImport] 已勾选高分推送，但未检测到任何已启用的推送渠道，请检查「规则与配置」中的推送开关与机器人凭证"
+        )
 
     l1_passed: list[tuple[JobItem, Optional[str]]] = []
     for job, budget_override in jobs_with_budget:
@@ -565,7 +582,7 @@ def _run_batch_import_pipeline(
         except Exception as exc:
             logger.warning(f"[BatchImport] L2a 快筛异常 ({job.title[:40]}): {exc}")
 
-    for job, budget_override, screening in winners:
+    for idx, (job, budget_override, screening) in enumerate(winners):
         try:
             analysis = analyzer.generate_proposal(job, screening)  # type: ignore[arg-type]
             if analysis is None:
@@ -579,9 +596,20 @@ def _run_batch_import_pipeline(
                 continue
 
             notified = False
-            for notifier in notifiers:
-                if notifier.send(job, analysis):
-                    notified = True
+            if notifiers:
+                # 批量连续推送多条高分单时适当间隔，避免触发飞书/企微/钉钉群机器人频率限制
+                if idx > 0:
+                    time.sleep(0.5)
+                for notifier in notifiers:
+                    if notifier.send(job, analysis):
+                        notified = True
+                        logger.success(
+                            f"[BatchImport] 推送成功 | 渠道={notifier.name} | 分数={analysis.match_score} | 标题={job.title[:50]}"
+                        )
+                    else:
+                        logger.error(
+                            f"[BatchImport] 推送失败 | 渠道={notifier.name} | 标题={job.title[:50]}"
+                        )
             runtime.storage.save_job(
                 job,
                 status="notified",
