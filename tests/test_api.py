@@ -282,7 +282,7 @@ def test_api_phase2_config_profile_skill_doc_and_radar(tmp_path: Path) -> None:
 
         logs_resp = client.get("/api/v1/radar/logs", params={"lines": 10})
         assert logs_resp.status_code == 200
-        assert logs_resp.json()["lines"] == ["line 1", "line 2", "line 3"]
+        assert logs_resp.json()["lines"] == ["line 3", "line 2", "line 1"]
 
         summary_resp = client.get("/api/v1/radar/daily-summary/preview")
         assert summary_resp.status_code == 200

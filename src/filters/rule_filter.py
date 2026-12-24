@@ -46,7 +46,10 @@ class RuleFilter:
                 return False, f"命中排除词: {bad_kw}"
 
         # 2. 白名单关键词校验（若配置非空，则至少命中一个）
-        if self._include_kw:
+        # 注意：社区隐性痛点（implicit_pain）与全站求工具/微SaaS信号（tool_request）由非技术业务方发布，
+        # 通常不含 Python/React 等技术栈词汇且已在采集层完成意图与商业动作初筛，因此跳过技术白名单防误杀。
+        bypass_tech_whitelist = job.signal_type in {"implicit_pain", "tool_request"}
+        if self._include_kw and not bypass_tech_whitelist:
             matched = any(good_kw in searchable_text for good_kw in self._include_kw)
             if not matched:
                 return False, "未命中任何目标技术关键词"

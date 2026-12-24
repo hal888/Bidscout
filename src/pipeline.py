@@ -53,6 +53,21 @@ class RadarPipeline:
         self.notifiers = notifiers
         self.dry_run = dry_run
 
+    def reload_components(
+        self,
+        config: AppConfig,
+        rule_filter: RuleFilter,
+        analyzer: Optional[AIJobAnalyzer],
+        notifiers: list[BaseNotifier],
+    ) -> None:
+        """
+        热更新管道运行期配置与组件引用（供配置热重载引擎在不停机状态下原子切换）。
+        """
+        self.config = config
+        self.rule_filter = rule_filter
+        self.analyzer = analyzer
+        self.notifiers = notifiers
+
     def process_batch(self, jobs: list[JobItem]) -> dict[str, int]:
         """
         批量处理一批采集到的标准化项目，并返回本轮统计指标。
@@ -99,6 +114,119 @@ class RadarPipeline:
 
         logger.info(f"[Pipeline] 本轮处理完成，统计={stats}")
         return stats
+
+    def prefilter_batch(self, jobs: list[JobItem]) -> tuple[list[JobItem], dict[str, int]]:
+        """
+        快进快出前置阶段（供异步优先级调度器调用）：
+        仅执行全局去重、冷启动 dry-run 入库与 L1 本地零成本硬规则过滤，
+        将通过 L1 的高潜项目返回，供后台 AI 消费线程池按平台优先级插队处理。
+        """
+        stats = {
+            "total": len(jobs),
+            "skipped_dup": 0,
+            "dry_run_saved": 0,
+            "filtered_l1": 0,
+            "queued_l2": 0,
+            "failed": 0,
+        }
+        l1_passed: list[JobItem] = []
+
+        for job in jobs:
+            try:
+                if self.storage.exists(job.platform, job.external_id):
+                    stats["skipped_dup"] += 1
+                    continue
+                if self.dry_run:
+                    self.storage.save_job(job, status="dry_run", reject_reason="冷启动仅入库不推送")
+                    stats["dry_run_saved"] += 1
+                    continue
+                passed, reason = self.rule_filter.check(job)
+                if not passed:
+                    logger.debug(f"[L1过滤] 淘汰 ({job.title[:40]}): {reason}")
+                    self.storage.save_job(job, status="filtered_l1", reject_reason=reason)
+                    stats["filtered_l1"] += 1
+                    continue
+                l1_passed.append(job)
+                stats["queued_l2"] += 1
+            except Exception as exc:
+                logger.exception(f"[Pipeline] L1前置过滤异常 ({job.platform}:{job.external_id}): {exc}")
+                stats["failed"] += 1
+
+        if stats["dry_run_saved"] or stats["filtered_l1"]:
+            self.storage.refresh_top_skills(limit=50)
+
+        return l1_passed, stats
+
+    def process_l2_single(self, job: JobItem) -> str:
+        """
+        单条项目 L2 AI 精筛与推送阶段（供优先级队列 AI Worker 线程调用）。
+        自动复用两阶段省 Token 策略（L2a 轻量打分 → 仅高分单执行 L2b 写提案与推送）。
+        """
+        # 二次去重防护：防止并发采集期间重复入队导致重复消费 Token
+        if self.storage.exists(job.platform, job.external_id):
+            return "skipped_dup"
+
+        if not (self.config.ai.enabled and self.analyzer is not None):
+            outcome = self._deliver_or_defer(job, None)
+            self.storage.refresh_top_skills(limit=50)
+            return outcome
+
+        use_two_stage = hasattr(self.analyzer, "screen") and hasattr(
+            self.analyzer, "generate_proposal"
+        )
+        if use_two_stage:
+            screening = self.analyzer.screen(job)
+            if screening is None:
+                self.storage.save_job(job, status="ai_failed", reject_reason="大模型轻量打分失败")
+                return "failed"
+
+            if screening.match_score < self.config.ai.min_push_score:
+                logger.info(
+                    f"[L2a快筛淘汰] 分数不足 ({screening.match_score} < {self.config.ai.min_push_score})，"
+                    f"已跳过写提案省 Token: {job.title[:50]}"
+                )
+                self.storage.save_job(
+                    job,
+                    status="filtered_ai",
+                    reject_reason=f"AI评分低于阈值 ({screening.match_score})",
+                    analysis=screening,
+                )
+                self.storage.refresh_top_skills(limit=50)
+                return "filtered_ai"
+
+            analysis = self.analyzer.generate_proposal(job, screening)
+            if analysis is None:
+                self.storage.save_job(
+                    job,
+                    status="ai_failed",
+                    reject_reason="高分单生成提案失败",
+                    analysis=screening,
+                )
+                return "failed"
+
+            outcome = self._deliver_or_defer(job, analysis)
+            self.storage.refresh_top_skills(limit=50)
+            return outcome
+
+        # 单阶段回退路径
+        analysis = self.analyzer.analyze(job)
+        if analysis is None:
+            self.storage.save_job(job, status="ai_failed", reject_reason="大模型调用失败")
+            return "failed"
+
+        if analysis.match_score < self.config.ai.min_push_score:
+            self.storage.save_job(
+                job,
+                status="filtered_ai",
+                reject_reason=f"AI评分低于阈值 ({analysis.match_score})",
+                analysis=analysis,
+            )
+            self.storage.refresh_top_skills(limit=50)
+            return "filtered_ai"
+
+        outcome = self._deliver_or_defer(job, analysis)
+        self.storage.refresh_top_skills(limit=50)
+        return outcome
 
     def _process_batch_two_stage(self, jobs: list[JobItem], stats: dict[str, int]) -> None:
         """两阶段缓存友好批处理：L1 本地初筛 → L2a 批量轻量打分 → L2b 分组高分写提案与推送。"""

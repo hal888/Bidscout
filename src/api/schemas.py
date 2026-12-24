@@ -176,7 +176,7 @@ class MarkdownDocUpdateRequest(BaseModel):
 
 
 class SecretsStatusOut(BaseModel):
-    """敏感密钥配置状态（仅返回是否已配置，绝不暴露明文）。"""
+    """敏感密钥配置状态（仅返回是否已配置与脱敏预览，绝不暴露完整明文）。"""
 
     has_llm_api_key: bool
     llm_model: str
@@ -185,8 +185,36 @@ class SecretsStatusOut(BaseModel):
     has_imap_credentials: bool
     has_wecom_webhook: bool
     has_dingtalk_webhook: bool
+    has_dingtalk_secret: bool = False
     has_feishu_webhook: bool
+    has_feishu_secret: bool = False
     has_telegram_bot: bool
+    # 脱敏预览字段（例如 https://open.feishu.cn/...8f9a），便于确认已配置哪个机器人而不泄密
+    feishu_webhook_masked: str = ""
+    wecom_webhook_masked: str = ""
+    dingtalk_webhook_masked: str = ""
+    telegram_chat_id_masked: str = ""
+
+
+class NotifierSecretsUpdatePayload(BaseModel):
+    """
+    Web 后台更新群机器人推送凭证请求体：
+    - 字段为 None 或空字符串时默认保持原配置不变（防止误覆盖）；
+    - 若需清空某渠道的后台配置，可传入对应 clear_* = True。
+    """
+
+    feishu_webhook_url: Optional[str] = None
+    feishu_secret: Optional[str] = None
+    wecom_webhook_url: Optional[str] = None
+    dingtalk_webhook_url: Optional[str] = None
+    dingtalk_secret: Optional[str] = None
+    telegram_bot_token: Optional[str] = None
+    telegram_chat_id: Optional[str] = None
+
+    clear_feishu: bool = False
+    clear_wecom: bool = False
+    clear_dingtalk: bool = False
+    clear_telegram: bool = False
 
 
 class BusinessConfigPayload(BaseModel):

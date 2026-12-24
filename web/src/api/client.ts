@@ -12,6 +12,7 @@ import type {
   JobDetail,
   JobListResponse,
   MarkdownDoc,
+  NotifierSecretsUpdatePayload,
   NotifierTestResponse,
   ProposalVariant,
   RadarLogsResponse,
@@ -222,6 +223,13 @@ export const bidscoutApi = {
     request<ConfigResponse>('/api/v1/config', {
       method: 'PUT',
       body: JSON.stringify(config),
+    }),
+
+  /** 在线保存群机器人 Webhook 与签名密钥（自动原子落盘并触发 10 秒热重载） */
+  updateNotifierSecrets: (payload: NotifierSecretsUpdatePayload) =>
+    request<ConfigResponse>('/api/v1/config/notifiers/secrets', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
     }),
 
   testNotifiers: () =>

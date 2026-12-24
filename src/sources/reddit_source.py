@@ -1,15 +1,12 @@
 """
 Reddit 主动需求信号采集器（三级采集策略：官方 OAuth2 优先 → Arctic Shift 公开归档 API 零 Key 默认 → Atom RSS 降级）。
 
-双模式监控策略：
+三模式监控策略：
 1. 明牌发单区（hiring_subreddits，如 r/forhire、r/hiring）：仅保留 `[Hiring]` 发单帖，自动剔除 `[For Hire]`；
-2. 隐性痛点区（pain_subreddits，如 r/shopify、r/n8n、r/SaaS）：按求助/自动化/外包意图词初筛后进入 L2 AI 判定。
-
-鉴权与数据源说明：
-- 若在 `.env` 配置了 `REDDIT_CLIENT_ID` 与 `REDDIT_CLIENT_SECRET`，优先通过 `https://oauth.reddit.com/r/{subreddit}/new` 拉取；
-- 默认零 Key 模式直接通过社区公开的 Arctic Shift Reddit 归档检索接口（`https://arctic-shift.photon-reddit.com/api/posts/search`）
-  拉取最新帖子，无需 Reddit OAuth 审批且不触发匿名 429 限流；
-- 若 Arctic Shift 临时不可用，再自动降级尝试官方 Atom RSS。
+2. 隐性痛点区（pain_subreddits，如 r/shopify、r/n8n、r/TattooArtists）：按求助/自动化/求工具词初筛后进入 L2 AI 判定；
+3. 全站求工具/微 SaaS 挖掘（enable_global_search + global_search_queries）：突破固定 Subreddit 限制，
+   在全 Reddit 扫描「looking for a website / recommend a tool / willing to pay」等高意图标题，
+   经噪音板块黑名单 + 商业动作词初筛后入库，同时兼顾「定制外包接单」与「垂直微 SaaS 需求灵感库」。
 """
 
 import hashlib
@@ -34,6 +31,9 @@ class RedditSource(BaseSource):
 
     OAUTH_TOKEN_URL = "https://www.reddit.com/api/v1/access_token"
     OAUTH_LIST_URL = "https://oauth.reddit.com/r/{subreddit}/new"
+    OAUTH_SEARCH_URL = "https://oauth.reddit.com/search"
+    PUBLIC_SEARCH_JSON_URL = "https://www.reddit.com/search.json"
+    PUBLIC_SEARCH_RSS_URL = "https://www.reddit.com/search.rss"
     ARCTIC_SHIFT_URL = "https://arctic-shift.photon-reddit.com/api/posts/search"
     RSS_URL_TEMPLATE = "https://www.reddit.com/r/{subreddit}/new/.rss"
     USER_AGENT = "macOS:com.bidscout.radar:v1.0 (personal lead radar)"
@@ -67,7 +67,18 @@ class RedditSource(BaseSource):
             if sub and sub.strip():
                 targets.append((sub.strip(), "implicit_pain"))
 
-        if not targets:
+        tool_subreddits = (
+            [sub.strip() for sub in self.config.tool_request_subreddits if sub and sub.strip()]
+            if self.config.enable_global_search
+            else []
+        )
+        global_queries = (
+            [q.strip() for q in self.config.global_search_queries if q and q.strip()]
+            if (self.config.enable_global_search and self.config.enable_reddit_com_global_search)
+            else []
+        )
+
+        if not targets and not tool_subreddits and not global_queries:
             return []
 
         collected: dict[str, JobItem] = {}
@@ -84,6 +95,7 @@ class RedditSource(BaseSource):
             if oauth_token:
                 backend_used = "oauth"
 
+            # 模式 1 & 2：拉取指定明牌发单板块与垂类痛点板块
             for idx, (subreddit, signal_type) in enumerate(targets):
                 if idx > 0:
                     time.sleep(0.5)
@@ -113,7 +125,71 @@ class RedditSource(BaseSource):
                 for item in items:
                     collected[item.external_id] = item
 
-        logger.info(f"[Reddit] 本轮共拉取去重后需求信号 {len(collected)} 条 (mode={backend_used})")
+            # 模式 3A：国内直连主力 —— 通过 Arctic Shift 扫描高付费率垂直行业板块池，
+            # 本地一次性匹配全套「求网站/求工具/求软件」意图短语 + 商业动作词（连续 3 次失败自动熔断防刷屏）
+            arctic_consecutive_failures = 0
+            for t_idx, subreddit in enumerate(tool_subreddits):
+                if not oauth_token and arctic_consecutive_failures >= 3:
+                    logger.warning(
+                        "[Reddit] Arctic Shift 连续 3 次返回异常（服务端可能维护中），已熔断本轮剩余行业池扫描。"
+                    )
+                    break
+                if targets or t_idx > 0:
+                    time.sleep(0.3)
+
+                tool_items: list[JobItem] = []
+                if oauth_token:
+                    tool_items = self._fetch_oauth_tool_subreddit(client, oauth_token, subreddit)
+                else:
+                    tool_items, ok = self._fetch_arctic_shift_tool_subreddit(client, subreddit)
+                    arctic_consecutive_failures = 0 if ok else (arctic_consecutive_failures + 1)
+
+                for item in tool_items:
+                    collected.setdefault(item.external_id, item)
+
+            # 模式 3B（可选）：海外/代理或 OAuth2 环境下的 reddit.com 全站关键词搜索，超时立即熔断不阻塞
+            global_aborted = False
+            for q_idx, query in enumerate(global_queries):
+                if global_aborted:
+                    break
+                if targets or tool_subreddits or q_idx > 0:
+                    time.sleep(1.2)
+
+                global_items: list[JobItem] = []
+                if oauth_token:
+                    global_items, aborted = self._fetch_oauth_global_query(
+                        client, oauth_token, query
+                    )
+                    if aborted:
+                        global_aborted = True
+                else:
+                    global_items, ok, aborted = self._fetch_public_json_global_query(
+                        client, query
+                    )
+                    if not ok:
+                        if aborted:
+                            global_aborted = True
+                            if not self._warned_anon_429:
+                                self._warned_anon_429 = True
+                                logger.warning(
+                                    "[Reddit] reddit.com 全站搜索不可达或触发限流，已熔断本轮全站检索（垂类行业池不受影响）。"
+                                )
+                        else:
+                            rss_items, rss_aborted = self._fetch_public_rss_global_query(client, query)
+                            if rss_items:
+                                global_items = rss_items
+                            elif rss_aborted:
+                                global_aborted = True
+
+                for item in global_items:
+                    # 若同一帖子已在明牌/痛点板块采集过，保留高优先级的原记录
+                    collected.setdefault(item.external_id, item)
+
+        logger.info(
+            f"[Reddit] 本轮共拉取去重后需求信号 {len(collected)} 条 "
+            f"(mode={backend_used}, subreddits={len(targets)}, "
+            f"tool_subreddits={len(tool_subreddits)}, global_queries={len(global_queries)})"
+        )
         return list(collected.values())
 
     def _ensure_oauth_token(self, client: httpx.Client) -> str:
@@ -165,6 +241,311 @@ class RedditSource(BaseSource):
         except Exception as exc:
             logger.warning(f"[Reddit] Arctic Shift 拉取 r/{subreddit} 失败: {exc}")
             return [], False
+
+    def _fetch_arctic_shift_tool_subreddit(
+        self,
+        client: httpx.Client,
+        subreddit: str,
+    ) -> tuple[list[JobItem], bool]:
+        """
+        通过国内直连的 Arctic Shift API 拉取单个垂直行业板块最新 25 条帖子，
+        并在本地一次性匹配「求网站/求工具/求软件」意图短语与商业动作词。
+        """
+        try:
+            resp = client.get(
+                self.ARCTIC_SHIFT_URL,
+                params={
+                    "subreddit": subreddit,
+                    "limit": 25,
+                    "sort": "desc",
+                },
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            posts = payload.get("data") if isinstance(payload, dict) else []
+            if not isinstance(posts, list):
+                return [], True
+            return (
+                self._parse_global_post_dicts(
+                    posts,
+                    matched_query=f"pool:r/{subreddit}",
+                    require_intent_phrase=True,
+                ),
+                True,
+            )
+        except Exception as exc:
+            logger.warning(f"[Reddit] Arctic Shift 行业池拉取 r/{subreddit} 失败: {exc}")
+            return [], False
+
+    def _fetch_oauth_tool_subreddit(
+        self,
+        client: httpx.Client,
+        token: str,
+        subreddit: str,
+    ) -> list[JobItem]:
+        """已配置 OAuth2 时拉取垂直行业板块最新帖并执行「求工具/求网站」过滤。"""
+        url = self.OAUTH_LIST_URL.format(subreddit=subreddit)
+        try:
+            resp = client.get(
+                url,
+                params={"limit": 25},
+                headers={"Authorization": f"Bearer {token}", "User-Agent": self.USER_AGENT},
+            )
+            if resp.status_code == 429:
+                return []
+            resp.raise_for_status()
+            children = ((resp.json().get("data") or {}).get("children")) or []
+            posts = [
+                child.get("data")
+                for child in children
+                if isinstance(child, dict) and isinstance(child.get("data"), dict)
+            ]
+            return self._parse_global_post_dicts(
+                posts,
+                matched_query=f"pool:r/{subreddit}",
+                require_intent_phrase=True,
+            )
+        except Exception as exc:
+            logger.warning(f"[Reddit] OAuth 行业池拉取 r/{subreddit} 失败: {exc}")
+            return []
+
+    def _fetch_public_json_global_query(
+        self,
+        client: httpx.Client,
+        query: str,
+    ) -> tuple[list[JobItem], bool, bool]:
+        """
+        通过 Reddit 公开全站 JSON 搜索接口（无需 Key）检索全站最新「求工具/求网站」帖子。
+        返回：(items, ok, rate_limited)
+        """
+        try:
+            resp = client.get(
+                self.PUBLIC_SEARCH_JSON_URL,
+                params={
+                    "q": f'title:"{query}"',
+                    "sort": "new",
+                    "t": "day",
+                    "limit": self.config.global_limit_per_query,
+                    "raw_json": 1,
+                },
+            )
+            if resp.status_code in (429, 403):
+                return [], False, True
+            resp.raise_for_status()
+            children = ((resp.json().get("data") or {}).get("children")) or []
+            posts = [
+                child.get("data")
+                for child in children
+                if isinstance(child, dict) and isinstance(child.get("data"), dict)
+            ]
+            return self._parse_global_post_dicts(posts, matched_query=query), True, False
+        except httpx.TimeoutException:
+            logger.warning(f"[Reddit] 公开全站 JSON 检索 '{query}' 超时（国内网络通常需代理）")
+            return [], False, True
+        except Exception as exc:
+            logger.warning(f"[Reddit] 公开全站 JSON 检索 '{query}' 失败: {exc}")
+            return [], False, False
+
+    def _fetch_public_rss_global_query(
+        self,
+        client: httpx.Client,
+        query: str,
+    ) -> tuple[list[JobItem], bool]:
+        """
+        通过 Reddit 公开全站 Atom RSS 接口降级检索全站最新帖子。
+        返回：(items, rate_limited)
+        """
+        try:
+            resp = client.get(
+                self.PUBLIC_SEARCH_RSS_URL,
+                params={
+                    "q": f'title:"{query}"',
+                    "sort": "new",
+                    "t": "day",
+                    "limit": self.config.global_limit_per_query,
+                },
+            )
+            if resp.status_code in (429, 403):
+                return [], True
+            resp.raise_for_status()
+            return self._parse_global_atom_feed(resp.text, matched_query=query), False
+        except Exception as exc:
+            logger.warning(f"[Reddit] 公开全站 RSS 检索 '{query}' 失败: {exc}")
+            return [], False
+
+    def _parse_global_atom_feed(self, xml_text: str, matched_query: str) -> list[JobItem]:
+        """将 Reddit 全站 search.rss Atom XML 转为标准字典后复用三层降噪解析逻辑。"""
+        try:
+            root = ET.fromstring(xml_text)
+        except ET.ParseError as exc:
+            logger.warning(f"[Reddit] 解析全站 RSS XML 失败: {exc}")
+            return []
+
+        posts: list[dict[str, Any]] = []
+        for entry in root.findall("atom:entry", _ATOM_NS):
+            title = (entry.findtext("atom:title", default="", namespaces=_ATOM_NS) or "").strip()
+            entry_id = (entry.findtext("atom:id", default="", namespaces=_ATOM_NS) or "").strip()
+            updated = (entry.findtext("atom:updated", default="", namespaces=_ATOM_NS) or "").strip()
+            published = (entry.findtext("atom:published", default="", namespaces=_ATOM_NS) or "").strip()
+            content_html = entry.findtext("atom:content", default="", namespaces=_ATOM_NS) or ""
+
+            link_el = entry.find("atom:link", _ATOM_NS)
+            url = (link_el.attrib.get("href", "") if link_el is not None else "").strip()
+            cat_el = entry.find("atom:category", _ATOM_NS)
+            subreddit = (cat_el.attrib.get("term", "") if cat_el is not None else "").strip()
+            if not subreddit and "/r/" in url:
+                parts = url.split("/r/", maxsplit=1)[1].split("/", maxsplit=1)
+                subreddit = parts[0].strip()
+
+            plain_desc = BeautifulSoup(content_html, "html.parser").get_text("\n", strip=True)
+            published_dt = self._parse_iso_datetime(published or updated)
+            posts.append(
+                {
+                    "name": entry_id,
+                    "subreddit": subreddit,
+                    "title": title,
+                    "selftext": plain_desc,
+                    "permalink": url,
+                    "created_utc": published_dt.timestamp() if published_dt else None,
+                    "over_18": False,
+                }
+            )
+        return self._parse_global_post_dicts(posts, matched_query=matched_query)
+
+    def _fetch_oauth_global_query(
+        self,
+        client: httpx.Client,
+        token: str,
+        query: str,
+    ) -> tuple[list[JobItem], bool]:
+        """已配置 OAuth2 时，使用官方 oauth.reddit.com/search 全站搜索接口拉取最新帖子。"""
+        try:
+            resp = client.get(
+                self.OAUTH_SEARCH_URL,
+                params={
+                    "q": f'title:"{query}"',
+                    "sort": "new",
+                    "t": "day",
+                    "limit": self.config.global_limit_per_query,
+                },
+                headers={"Authorization": f"Bearer {token}", "User-Agent": self.USER_AGENT},
+            )
+            if resp.status_code == 429:
+                logger.warning(f"[Reddit] OAuth 全站搜索触发限流 (429)，query='{query}'")
+                return [], True
+            resp.raise_for_status()
+            children = ((resp.json().get("data") or {}).get("children")) or []
+            posts = [
+                child.get("data")
+                for child in children
+                if isinstance(child, dict) and isinstance(child.get("data"), dict)
+            ]
+            return self._parse_global_post_dicts(posts, matched_query=query), False
+        except Exception as exc:
+            logger.warning(f"[Reddit] OAuth 全站搜索 '{query}' 失败: {exc}")
+            return [], False
+
+    def _parse_global_post_dicts(
+        self,
+        posts: list[dict[str, Any]],
+        matched_query: str,
+        require_intent_phrase: bool = False,
+    ) -> list[JobItem]:
+        """
+        解析「求工具/求网站」帖子并执行三层降噪：
+        1. 剔除 NSFW（over_18）、已删除帖及噪音板块黑名单（娱乐/盗版/作业等）；
+        2. 剔除上下文过短（小于 global_min_text_chars）的一句话灌水帖；
+        3. 若 require_intent_phrase=True（行业池拉取模式），校验命中至少 1 个求工具/求网站意图短语；
+        4. 校验至少命中 1 个商业/工作流动作词（global_business_keywords）。
+        """
+        excluded_subs = {
+            sub.strip().lower().removeprefix("r/")
+            for sub in self.config.global_exclude_subreddits
+            if sub and sub.strip()
+        }
+        intent_phrases = [
+            q.strip().lower()
+            for q in self.config.global_search_queries
+            if q and q.strip()
+        ]
+        biz_kws = [
+            kw.strip().lower()
+            for kw in self.config.global_business_keywords
+            if kw and kw.strip()
+        ]
+
+        items: list[JobItem] = []
+        for post in posts:
+            if not isinstance(post, dict):
+                continue
+            if post.get("over_18") is True:
+                continue
+
+            subreddit = str(post.get("subreddit") or "").strip()
+            if not subreddit or subreddit.lower() in excluded_subs:
+                continue
+
+            title = str(post.get("title") or "").strip()
+            selftext = str(post.get("selftext") or "").strip()
+            if not title or selftext in ("[removed]", "[deleted]"):
+                continue
+
+            # 过滤过短灌水帖（缺少场景上下文无法判断商业价值）
+            combined_text = f"{title}\n{selftext}".strip()
+            if len(combined_text) < self.config.global_min_text_chars:
+                continue
+
+            lower_combined = combined_text.lower()
+            # 行业板块池模式下，校验帖子确实表达了「求网站/求工具/求软件/愿付费」意图
+            if require_intent_phrase and intent_phrases:
+                if not any(phrase in lower_combined for phrase in intent_phrases):
+                    continue
+
+            # 商业/工作流动作词二次初筛
+            if biz_kws and not any(kw in lower_combined for kw in biz_kws):
+                continue
+
+            permalink = str(post.get("permalink") or "").strip()
+            raw_name = str(post.get("name") or "").strip()
+            raw_id = str(post.get("id") or "").strip()
+            if not permalink and raw_id:
+                permalink = f"/r/{subreddit}/comments/{raw_id}/"
+            if not permalink:
+                continue
+
+            if raw_name:
+                external_id = raw_name
+            elif raw_id:
+                external_id = raw_id if raw_id.startswith("t3_") else f"t3_{raw_id}"
+            else:
+                external_id = ""
+
+            created_utc = post.get("created_utc")
+            published_at = (
+                datetime.fromtimestamp(created_utc, tz=timezone.utc)
+                if isinstance(created_utc, (int, float))
+                else None
+            )
+            url = f"https://www.reddit.com{permalink}" if permalink.startswith("/") else permalink
+
+            items.append(
+                JobItem(
+                    platform="reddit",
+                    external_id=external_id or hashlib.sha256(url.encode("utf-8")).hexdigest()[:16],
+                    title=title[:220],
+                    description=(selftext or title)[:3500],
+                    url=url,
+                    budget_type="unknown",
+                    currency="USD",
+                    # 保留行业板块标签 r/<subreddit> + ToolRequest / MicroSaaS 标签，便于在 Web 控制台按行业或微SaaS灵感检索
+                    skills=[f"r/{subreddit}", "Reddit", "ToolRequest", "MicroSaaS"],
+                    bid_count=int(post["num_comments"]) if isinstance(post.get("num_comments"), int) else None,
+                    published_at=published_at,
+                    signal_type="tool_request",
+                    raw_payload=f"[query={matched_query}] {(selftext or title)}"[:2500],
+                )
+            )
+        return items
 
     def _fetch_oauth_subreddit(
         self,

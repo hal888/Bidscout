@@ -1297,3 +1297,132 @@ def test_per_platform_skill_routing() -> None:
     assert analyzer.get_effective_skill_name(up_email_job) == "upwork-skills"
     assert analyzer.get_effective_skill_name(xhs_job) == "community-outreach"
     assert analyzer.get_effective_skill_name(v2ex_job) == "bid-proposal"
+
+
+def test_reddit_global_tool_request_filtering_and_routing() -> None:
+    """
+    验证 Reddit 全站「求工具/求网站」模式：
+    1. 能精准捕获 r/TattooArtists 这类长尾垂直职业板块的真实软件/网站需求；
+    2. 自动过滤噪音板块（r/piracy）、NSFW 帖、过短水帖与无商业动作词的帖子；
+    3. L1 规则过滤器对 tool_request 免除技术栈白名单校验（防误杀非技术老板帖）；
+    4. AI 分析器自动将 tool_request 路由至 community-outreach 破冰 Skill。
+    """
+    cfg = RedditSourceConfig(enabled=True, enable_global_search=True)
+    reddit = RedditSource(cfg)
+
+    mock_posts = [
+        # 正向案例：r/TattooArtists 纹身师求可上传图稿的网站（不含 Python/React 技术词）
+        {
+            "id": "1ypw0o6",
+            "subreddit": "TattooArtists",
+            "title": "Looking for a website where I can upload all my tattoo flash portfolio",
+            "selftext": "I want my clients to browse my flash gallery and request booking appointments easily.",
+            "permalink": "/r/TattooArtists/comments/1ypw0o6/looking_for_a_website/",
+            "created_utc": 1766390400,
+            "num_comments": 4,
+            "over_18": False,
+        },
+        # 噪音 1：命中噪音板块黑名单 r/piracy
+        {
+            "id": "noise1",
+            "subreddit": "Piracy",
+            "title": "Looking for a website to watch movies free",
+            "selftext": "Need a platform to stream movies for free with no ads for my team.",
+            "permalink": "/r/Piracy/comments/noise1/movies/",
+            "over_18": False,
+        },
+        # 噪音 2：NSFW 帖子
+        {
+            "id": "noise2",
+            "subreddit": "TattooArtists",
+            "title": "Looking for a website to upload portfolio",
+            "selftext": "NSFW portfolio upload for clients and booking.",
+            "permalink": "/r/TattooArtists/comments/noise2/nsfw/",
+            "over_18": True,
+        },
+        # 噪音 3：过短水帖
+        {
+            "id": "noise3",
+            "subreddit": "photography",
+            "title": "Looking for a website",
+            "selftext": "Help",
+            "permalink": "/r/photography/comments/noise3/short/",
+            "over_18": False,
+        },
+        # 噪音 4：未命中任何商业/工作流动作词
+        {
+            "id": "noise4",
+            "subreddit": "casualconversation",
+            "title": "Looking for a website with funny cat pictures",
+            "selftext": "Just bored on a rainy afternoon and want to look at cute cats.",
+            "permalink": "/r/casualconversation/comments/noise4/cats/",
+            "over_18": False,
+        },
+    ]
+
+    items = reddit._parse_global_post_dicts(mock_posts, matched_query="looking for a website")
+    assert len(items) == 1
+    item = items[0]
+    assert item.external_id == "t3_1ypw0o6"
+    assert item.signal_type == "tool_request"
+    assert "r/TattooArtists" in item.skills
+    assert "MicroSaaS" in item.skills
+    assert "ToolRequest" in item.skills
+
+    # L1 防误杀验证：即使 include_keywords 仅配置了 Python/Java，纯业务 tool_request 也不应被误杀
+    rule_filter = RuleFilter(FilterConfig(include_keywords=["python", "java"], exclude_keywords=["casino"]))
+    passed, reason = rule_filter.check(item)
+    assert passed is True, f"不应误杀纯业务求工具帖，实际原因: {reason}"
+
+    # 路由验证：tool_request 自动路由至 community-outreach Skill
+    analyzer = AIJobAnalyzer(
+        AIConfig(profile_path="nonexistent.md", proposal_skill="bid-proposal"),
+        SecretsConfig(),
+    )
+    assert analyzer.get_effective_skill_name(item) == "community-outreach"
+
+
+def test_reddit_alert_email_parser_f5bot_and_redditmail() -> None:
+    """
+    验证 F5Bot 实时关键词告警邮件与 Reddit 官方邮件（click.redditmail.com 跳转链接）
+    均可正确解码提取板块、真实 URL、去重 ID (t3_xxx) 与 MicroSaaS 标签。
+    """
+    from src.sources.email_parsers.reddit_alert import parse_reddit_alert_email
+
+    # 1. Reddit 官方邮件推送（还原用户真实链接格式）
+    redditmail_html = (
+        '<a href="https://click.redditmail.com/CL0/https:%2F%2Fwww.reddit.com%2Fr%2FTattooArtists'
+        '%2Fcomments%2F1ypw0o6%2F%25E6%25B1%2582%25E6%258E%25A8%25E8%258D%2590%2F?ref=email_digest">'
+        "求推荐一个可以上传所有纹身图稿的在线网站</a>"
+    )
+    rm_items = parse_reddit_alert_email(
+        subject="Reddit: 求推荐一个可以上传所有纹身图稿的在线网站",
+        text_body="",
+        html_body=redditmail_html,
+        sender="noreply@redditmail.com",
+    )
+    assert len(rm_items) == 1
+    assert rm_items[0].platform == "reddit"
+    assert rm_items[0].external_id == "t3_1ypw0o6"
+    assert rm_items[0].url == "https://www.reddit.com/r/TattooArtists/comments/1ypw0o6/"
+    assert "r/TattooArtists" in rm_items[0].skills
+    assert "MicroSaaS" in rm_items[0].skills
+    assert rm_items[0].signal_type == "tool_request"
+
+    # 2. F5Bot 实时关键词告警邮件
+    f5bot_text = (
+        "Your keyword 'looking for a website' was mentioned on Reddit:\n"
+        "Looking for a website to manage client bookings and tattoo flash\n"
+        "https://www.reddit.com/r/TattooArtists/comments/abc123/looking_for_a_website/\n"
+    )
+    f5_items = parse_reddit_alert_email(
+        subject="F5Bot: looking for a website",
+        text_body=f5bot_text,
+        html_body="",
+        sender="admin@f5bot.com",
+    )
+    assert len(f5_items) == 1
+    assert f5_items[0].external_id == "t3_abc123"
+    assert "F5Bot" in f5_items[0].skills
+    assert "r/TattooArtists" in f5_items[0].skills
+    assert "manage client bookings" in f5_items[0].title

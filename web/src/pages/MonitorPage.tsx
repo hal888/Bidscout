@@ -166,7 +166,7 @@ export const MonitorPage: React.FC = () => {
         <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between text-xs text-slate-300">
           <div className="flex items-center gap-2">
             <Terminal className="w-4 h-4 text-emerald-400" />
-            <span>最新运行日志（{logsData?.log_file || '暂无日志文件'}）</span>
+            <span>最新运行日志 · 最新在前（{logsData?.log_file || '暂无日志文件'}）</span>
           </div>
           <button
             type="button"

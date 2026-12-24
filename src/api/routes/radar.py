@@ -19,6 +19,7 @@ from src.filters.rule_filter import RuleFilter
 from src.main import build_notifiers, build_sources
 from src.notifiers.base import format_daily_summary_markdown
 from src.pipeline import RadarPipeline
+from src.scheduler_engine import run_sources_concurrently
 
 router = APIRouter(
     prefix="/api/v1/radar",
@@ -84,14 +85,16 @@ def get_radar_logs(
     lines: int = Query(default=120, ge=10, le=500),
     runtime: AppRuntime = Depends(get_runtime),
 ) -> RadarLogsResponse:
-    """读取最新运行日志的尾部 N 行。"""
+    """读取最新运行日志的尾部 N 行，并按时间倒序返回（最新日志显示在最前面）。"""
     latest_log = _find_latest_log_file(runtime.config.storage.log_dir)
     if latest_log is None:
         return RadarLogsResponse(log_file=None, lines=[])
     all_lines = latest_log.read_text(encoding="utf-8", errors="replace").splitlines()
+    # 倒序排列，使最新产生的日志位于列表最前面，方便监控页第一时间查看
+    recent_lines = list(reversed(all_lines[-lines:]))
     return RadarLogsResponse(
         log_file=str(latest_log),
-        lines=all_lines[-lines:],
+        lines=recent_lines,
     )
 
 
@@ -159,25 +162,8 @@ def trigger_radar_run_once(
             dry_run=dry_run,
         )
 
-        sources_run: list[str] = []
-        stats_by_source: dict[str, dict[str, int]] = {}
-        for source, _ in sources:
-            sources_run.append(source.name)
-            jobs = source.fetch_jobs()
-            if jobs:
-                stats_by_source[source.name] = pipeline.process_batch(jobs)
-            else:
-                stats_by_source[source.name] = {
-                    "total": 0,
-                    "skipped_dup": 0,
-                    "dry_run_saved": 0,
-                    "filtered_l1": 0,
-                    "filtered_ai": 0,
-                    "notified": 0,
-                    "quiet_skipped": 0,
-                    "failed": 0,
-                }
-
+        # 多平台并发采集，防止单个慢源拖慢 Web 手动触发接口导致 504 超时
+        sources_run, stats_by_source = run_sources_concurrently(sources, pipeline)
         return RadarRunResult(sources_run=sources_run, stats_by_source=stats_by_source)
     finally:
         _radar_run_lock.release()

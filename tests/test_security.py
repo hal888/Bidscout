@@ -230,3 +230,65 @@ def test_production_mode_hides_docs_and_adds_security_headers(
         assert health.headers.get("x-content-type-options") == "nosniff"
     finally:
         storage.close()
+
+
+def test_notifier_secrets_online_update_masking_ssrf_and_clear(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    验证后台在线配置群机器人凭证：
+    1. 拦截指向内网地址的 Webhook（防 SSRF）；
+    2. 合法飞书 Webhook + Secret 原子落盘并立即热更新内存，接口仅返回脱敏预览不返回明文；
+    3. load_config() 自动加载 notifiers.secrets.yaml 覆盖 .env；
+    4. clear_feishu=True 正确清空后台覆盖。
+    """
+    from src.config import get_notifier_secrets_path, load_config
+
+    monkeypatch.delenv("FEISHU_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("FEISHU_SECRET", raising=False)
+
+    client, storage = _make_client(tmp_path)
+    try:
+        # 1. 内网 Webhook URL 应被 SSRF 校验拦截返回 400
+        bad_resp = client.put(
+            "/api/v1/config/notifiers/secrets",
+            json={"feishu_webhook_url": "http://127.0.0.1:9000/hook"},
+        )
+        assert bad_resp.status_code == 400
+        assert "安全校验" in bad_resp.json()["detail"]
+
+        # 2. 使用合法公网 IP 的测试 Webhook URL（避免依赖外部 DNS）
+        valid_hook = "https://1.1.1.1/open-apis/bot/v2/hook/secret-token-9f8e"
+        ok_resp = client.put(
+            "/api/v1/config/notifiers/secrets",
+            json={
+                "feishu_webhook_url": valid_hook,
+                "feishu_secret": "my-feishu-sign-key",
+            },
+        )
+        assert ok_resp.status_code == 200
+        sec_status = ok_resp.json()["secrets_status"]
+        assert sec_status["has_feishu_webhook"] is True
+        assert sec_status["has_feishu_secret"] is True
+        # 接口绝不返回完整明文，仅返回脱敏预览
+        assert "secret-token-9f8e" not in sec_status["feishu_webhook_masked"]
+        assert sec_status["feishu_webhook_masked"].endswith("9f8e")
+        assert "my-feishu-sign-key" not in ok_resp.text
+
+        # 3. 确认文件已落盘，且 load_config() 热加载时能读到最新机器人凭证
+        cfg_file = tmp_path / "config.yaml"
+        assert get_notifier_secrets_path(str(cfg_file)).is_file()
+        reloaded = load_config(config_path=str(cfg_file), env_path=str(tmp_path / "no.env"))
+        assert reloaded.secrets.feishu_webhook_url == valid_hook
+        assert reloaded.secrets.feishu_secret == "my-feishu-sign-key"
+
+        # 4. 清空后台配置后恢复未配置状态
+        clear_resp = client.put(
+            "/api/v1/config/notifiers/secrets",
+            json={"clear_feishu": True},
+        )
+        assert clear_resp.status_code == 200
+        assert clear_resp.json()["secrets_status"]["has_feishu_webhook"] is False
+    finally:
+        storage.close()

@@ -9,11 +9,32 @@
 
 import os
 from pathlib import Path
+import threading
 from typing import Optional
 
 import yaml
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
+
+
+def atomic_write_text(target_path: Path, content: str, encoding: str = "utf-8") -> None:
+    """
+    原子写入文本文件（先写同目录临时文件再 os.replace），
+    避免 Web 容器写配置到一半时被后台热重载线程读到残缺内容。
+    """
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = f".{target_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp_path = target_path.parent / tmp_name
+    try:
+        tmp_path.write_text(content, encoding=encoding)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
 
 
 class SchedulerConfig(BaseModel):
@@ -94,7 +115,7 @@ class HackerNewsSourceConfig(BaseModel):
 
 
 class RedditSourceConfig(BaseModel):
-    """Reddit（官方 Atom RSS）明牌发单区与隐性痛点区需求信号源配置。"""
+    """Reddit 三模式需求信号源配置（明牌发单区 + 垂类痛点区 + 全站求工具/微SaaS挖掘）。"""
 
     enabled: bool = Field(default=False, description="是否启用 Reddit 需求信号采集")
     hiring_subreddits: list[str] = Field(
@@ -102,14 +123,30 @@ class RedditSourceConfig(BaseModel):
         description="明牌发单板块（自动仅保留 [Hiring]，剔除 [For Hire]）",
     )
     pain_subreddits: list[str] = Field(
-        default_factory=lambda: ["shopify", "automation", "SaaS", "smallbusiness"],
-        description="隐性痛点求助板块（按 pain_keywords 初筛后交由 AI 判定付费意图）",
+        default_factory=lambda: [
+            "SomebodyMakeThis",
+            "shopify",
+            "automation",
+            "n8n",
+            "SaaS",
+            "smallbusiness",
+            "Entrepreneur",
+            "TattooArtists",
+        ],
+        description="隐性痛点与垂直职业求助板块（按 pain_keywords 初筛后交由 AI 判定付费/微SaaS价值）",
     )
     pain_keywords: list[str] = Field(
         default_factory=lambda: [
             "looking for",
+            "willing to pay",
+            "would pay",
             "hire",
             "need help",
+            "is there a website",
+            "is there an app",
+            "is there a tool",
+            "recommend a website",
+            "recommend a tool",
             "automate",
             "automation",
             "sync",
@@ -120,7 +157,157 @@ class RedditSourceConfig(BaseModel):
             "developer",
             "api",
         ],
-        description="隐性痛点板块的求助/外包意图初筛关键词",
+        description="隐性痛点板块的求助/外包/求工具意图初筛关键词",
+    )
+    enable_global_search: bool = Field(
+        default=True,
+        description="是否开启「求工具/求网站/找软件」微SaaS与定制建单挖掘模式（默认走国内直连的 Arctic Shift 垂直行业池）",
+    )
+    tool_request_subreddits: list[str] = Field(
+        default_factory=lambda: [
+            # 需求许愿池与软件工具讨论区
+            "SomebodyMakeThis",
+            "AppIdeas",
+            "software",
+            "selfhosted",
+            # 创作者 / 视觉 / 作品集强需求行业
+            "TattooArtists",
+            "photography",
+            "WeddingPhotography",
+            "ArtBusiness",
+            "graphic_design",
+            # 本地工作室 / 服务业（预约、客户管理、收款强需求）
+            "Barber",
+            "Esthetics",
+            "personaltraining",
+            "CleaningBusiness",
+            "landscaping",
+            "PropertyManagement",
+            # 电商 / 财务 / 表格自动化高付费群体
+            "EtsySellers",
+            "ecommerce",
+            "Bookkeeping",
+            "excel",
+            "Airtable",
+            "Notion",
+            "n8n",
+        ],
+        description="通过 Arctic Shift 国内直连扫描的高付费率垂直行业/创作者板块池",
+    )
+    enable_reddit_com_global_search: bool = Field(
+        default=False,
+        description="是否额外调用 www.reddit.com 全站搜索（国内无代理环境会超时，仅建议在海外/代理或已配 OAuth2 时开启）",
+    )
+    global_search_queries: list[str] = Field(
+        default_factory=lambda: [
+            "looking for a website",
+            "looking for a site",
+            "looking for an app",
+            "looking for a tool",
+            "looking for software",
+            "looking for a platform",
+            "recommend a website",
+            "recommend an app",
+            "recommend a tool",
+            "is there a website",
+            "is there an app",
+            "is there a tool",
+            "website where i can",
+            "app where i can",
+            "best website for",
+            "best app for",
+            "best tool for",
+            "willing to pay",
+            "would pay for",
+            "need someone to build",
+        ],
+        description="「求工具/求网站/找软件」意图短语库（本地匹配垂类板块新帖，或用于 reddit.com 全站搜索）",
+    )
+    global_limit_per_query: int = Field(
+        default=15,
+        ge=5,
+        le=50,
+        description="全站搜索每条短语单轮拉取的最新帖子上限",
+    )
+    global_min_text_chars: int = Field(
+        default=40,
+        ge=0,
+        le=1000,
+        description="全站搜索帖子的最小文本长度（标题+正文），过滤无上下文的一句话灌水帖",
+    )
+    global_exclude_subreddits: list[str] = Field(
+        default_factory=lambda: [
+            "piracy",
+            "freemediaheckyeah",
+            "torrents",
+            "anime",
+            "manga",
+            "comics",
+            "gaming",
+            "movies",
+            "television",
+            "music",
+            "books",
+            "homeworkhelp",
+            "memes",
+            "askreddit",
+            "tipofmytongue",
+            "findareddit",
+            "helpmefind",
+            "teenagers",
+            "nsfw",
+            "porn",
+        ],
+        description="全站搜索噪音板块黑名单（自动剔除娱乐/盗版/作业等无商业价值社区）",
+    )
+    global_business_keywords: list[str] = Field(
+        default_factory=lambda: [
+            "upload",
+            "portfolio",
+            "gallery",
+            "booking",
+            "appointment",
+            "client",
+            "clients",
+            "customer",
+            "customers",
+            "manage",
+            "management",
+            "inventory",
+            "invoice",
+            "billing",
+            "schedule",
+            "scheduling",
+            "workflow",
+            "automate",
+            "automation",
+            "sync",
+            "dashboard",
+            "crm",
+            "spreadsheet",
+            "excel",
+            "database",
+            "report",
+            "reporting",
+            "business",
+            "studio",
+            "shop",
+            "store",
+            "agency",
+            "team",
+            "saas",
+            "platform",
+            "track",
+            "tracking",
+            "form",
+            "portal",
+            "catalog",
+            "catalogue",
+            "quote",
+            "budget",
+            "pay",
+        ],
+        description="全站搜索商业/工作流动作词二次初筛（至少命中一个才进入 AI 评估）",
     )
 
 
@@ -321,6 +508,64 @@ class AppConfig(BaseModel):
     secrets: SecretsConfig = Field(default_factory=SecretsConfig)
 
 
+# 支持通过 Web 后台在线配置并热重载的群机器人推送凭证字段
+NOTIFIER_SECRET_FIELDS: tuple[str, ...] = (
+    "wecom_webhook_url",
+    "dingtalk_webhook_url",
+    "dingtalk_secret",
+    "feishu_webhook_url",
+    "feishu_secret",
+    "telegram_bot_token",
+    "telegram_chat_id",
+)
+
+
+def get_notifier_secrets_path(config_path: str = "config/config.yaml") -> Path:
+    """获取与 config.yaml 同目录的推送机器人凭证文件路径（不纳入 Git）。"""
+    return Path(config_path).parent / "notifiers.secrets.yaml"
+
+
+def load_notifier_secrets_file(config_path: str = "config/config.yaml") -> dict[str, str]:
+    """读取后台保存的推送机器人凭证覆盖文件；不存在或损坏时返回空字典。"""
+    secrets_file = get_notifier_secrets_path(config_path)
+    if not secrets_file.is_file():
+        return {}
+    try:
+        raw = yaml.safe_load(secrets_file.read_text(encoding="utf-8")) or {}
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            field: str(raw[field]).strip()
+            for field in NOTIFIER_SECRET_FIELDS
+            if field in raw and raw[field] is not None
+        }
+    except Exception:
+        return {}
+
+
+def save_notifier_secrets_file(
+    config_path: str,
+    overrides: dict[str, str],
+) -> Path:
+    """原子保存后台配置的推送机器人凭证并收紧为仅属主读写（0600）。"""
+    secrets_file = get_notifier_secrets_path(config_path)
+    clean_payload = {
+        field: str(overrides[field]).strip()
+        for field in NOTIFIER_SECRET_FIELDS
+        if field in overrides and str(overrides[field]).strip()
+    }
+    atomic_write_text(
+        secrets_file,
+        yaml.safe_dump(clean_payload, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    try:
+        os.chmod(secrets_file, 0o600)
+    except OSError:
+        pass
+    return secrets_file
+
+
 def load_config(
     config_path: str = "config/config.yaml",
     env_path: str = ".env",
@@ -351,8 +596,17 @@ def load_config(
     with yaml_file.open("r", encoding="utf-8") as f:
         raw_data = yaml.safe_load(f) or {}
 
-    # 3. 组装敏感环境变量配置
+    # 3. 组装敏感环境变量配置（并叠加 Web 后台保存的 notifiers.secrets.yaml 热配置覆盖）
     imap_port_raw = os.getenv("IMAP_PORT", "993").strip()
+    notifier_overrides = load_notifier_secrets_file(config_path)
+
+    def _pick_notifier_secret(field_name: str, env_name: str) -> str:
+        # 优先使用后台在线配置的非空凭证，未配置时回退 .env 环境变量
+        override_val = notifier_overrides.get(field_name, "").strip()
+        if override_val:
+            return override_val
+        return os.getenv(env_name, "").strip()
+
     secrets = SecretsConfig(
         llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
         llm_base_url=os.getenv("LLM_BASE_URL", "https://api.deepseek.com/v1").strip(),
@@ -365,13 +619,13 @@ def load_config(
         imap_port=int(imap_port_raw) if imap_port_raw.isdigit() else 993,
         imap_user=os.getenv("IMAP_USER", "").strip(),
         imap_password=os.getenv("IMAP_PASSWORD", "").strip(),
-        wecom_webhook_url=os.getenv("WECOM_WEBHOOK_URL", "").strip(),
-        dingtalk_webhook_url=os.getenv("DINGTALK_WEBHOOK_URL", "").strip(),
-        dingtalk_secret=os.getenv("DINGTALK_SECRET", "").strip(),
-        feishu_webhook_url=os.getenv("FEISHU_WEBHOOK_URL", "").strip(),
-        feishu_secret=os.getenv("FEISHU_SECRET", "").strip(),
-        telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
-        telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", "").strip(),
+        wecom_webhook_url=_pick_notifier_secret("wecom_webhook_url", "WECOM_WEBHOOK_URL"),
+        dingtalk_webhook_url=_pick_notifier_secret("dingtalk_webhook_url", "DINGTALK_WEBHOOK_URL"),
+        dingtalk_secret=_pick_notifier_secret("dingtalk_secret", "DINGTALK_SECRET"),
+        feishu_webhook_url=_pick_notifier_secret("feishu_webhook_url", "FEISHU_WEBHOOK_URL"),
+        feishu_secret=_pick_notifier_secret("feishu_secret", "FEISHU_SECRET"),
+        telegram_bot_token=_pick_notifier_secret("telegram_bot_token", "TELEGRAM_BOT_TOKEN"),
+        telegram_chat_id=_pick_notifier_secret("telegram_chat_id", "TELEGRAM_CHAT_ID"),
     )
 
     raw_data["secrets"] = secrets.model_dump()

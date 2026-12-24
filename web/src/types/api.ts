@@ -116,8 +116,28 @@ export interface SecretsStatus {
   has_imap_credentials: boolean;
   has_wecom_webhook: boolean;
   has_dingtalk_webhook: boolean;
+  has_dingtalk_secret?: boolean;
   has_feishu_webhook: boolean;
+  has_feishu_secret?: boolean;
   has_telegram_bot: boolean;
+  feishu_webhook_masked?: string;
+  wecom_webhook_masked?: string;
+  dingtalk_webhook_masked?: string;
+  telegram_chat_id_masked?: string;
+}
+
+export interface NotifierSecretsUpdatePayload {
+  feishu_webhook_url?: string;
+  feishu_secret?: string;
+  wecom_webhook_url?: string;
+  dingtalk_webhook_url?: string;
+  dingtalk_secret?: string;
+  telegram_bot_token?: string;
+  telegram_chat_id?: string;
+  clear_feishu?: boolean;
+  clear_wecom?: boolean;
+  clear_dingtalk?: boolean;
+  clear_telegram?: boolean;
 }
 
 export interface BusinessConfig {
@@ -167,6 +187,14 @@ export interface BusinessConfig {
       hiring_subreddits: string[];
       pain_subreddits: string[];
       pain_keywords: string[];
+      enable_global_search?: boolean;
+      enable_reddit_com_global_search?: boolean;
+      tool_request_subreddits?: string[];
+      global_search_queries?: string[];
+      global_limit_per_query?: number;
+      global_min_text_chars?: number;
+      global_exclude_subreddits?: string[];
+      global_business_keywords?: string[];
     };
     github_issues: {
       enabled: boolean;

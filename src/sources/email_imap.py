@@ -20,6 +20,7 @@ from src.config import EmailImapSourceConfig, SecretsConfig
 from src.models import JobItem
 from src.sources.base import BaseSource
 from src.sources.email_parsers.generic import parse_generic_email
+from src.sources.email_parsers.reddit_alert import parse_reddit_alert_email
 from src.sources.email_parsers.upwork import parse_upwork_email
 
 
@@ -115,8 +116,12 @@ class EmailImapSource(BaseSource):
         text_body, html_body = self._extract_bodies(msg)
         received_at = self._parse_date(msg.get("Date"))
 
-        if "upwork.com" in sender.lower():
+        lower_sender = sender.lower()
+        if "upwork.com" in lower_sender:
             return parse_upwork_email(subject, text_body, html_body, received_at)
+
+        if any(dom in lower_sender for dom in ("f5bot.com", "redditmail.com", "reddit.com")):
+            return parse_reddit_alert_email(subject, text_body, html_body, received_at, sender=sender)
 
         return parse_generic_email(sender, subject, text_body, html_body, received_at)
 

@@ -4,6 +4,7 @@
 !.env.example
 config/config.yaml
 config/profile.md
+config/notifiers.secrets.yaml
 
 # 运行时数据与日志
 data/

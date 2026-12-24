@@ -247,7 +247,7 @@ class AIJobAnalyzer:
 
         use_outreach = (
             (
-                job.signal_type in ("explicit_hiring", "implicit_pain")
+                job.signal_type in ("explicit_hiring", "implicit_pain", "tool_request")
                 or job.platform == "xiaohongshu"
             )
             and bool(self._outreach_skill_text)
@@ -651,6 +651,11 @@ class AIJobAnalyzer:
 - 75-84 分：匹配度良好、可胜任且具备交付优势，推荐投标；
 - 50-74 分：部分匹配，或预算偏低/需求较模糊；
 - 0-49 分：方向不符、垃圾广告/非软件开发、严重低价内卷或存在明显风险。
+
+特别规则（当信号类型为 tool_request 或 implicit_pain，即非技术行业用户在社区发帖「求推荐网站/工具/软件」时）：
+- 同时评估两个商业维度：① 定制建站/自动化外包接单可行性；② 垂直细分微 SaaS 产品需求价值（高频共性痛点、愿意为专业工具付费）；
+- 请在 summary_zh 开头用【定制接单】、【微SaaS灵感】或【接单+微SaaS】标明机会类型，并指出对方真实业务痛点与现有通用工具的不足；
+- 若发帖人只是找免费娱乐/盗版资源/一次性个人消费网站（无商业付费潜力），直接打 0-35 分淘汰。
 """
 
     def _build_proposal_system_prompt(
@@ -722,6 +727,7 @@ class AIJobAnalyzer:
         )
         return (
             f"来源平台：{job.platform}\n"
+            f"信号类型：{job.signal_type}\n"
             f"项目标题：{job.title}\n"
             f"预算范围：{job.format_budget()}\n"
             f"当前已投标人数：{bid_str}\n"

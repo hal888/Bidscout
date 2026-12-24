@@ -8,13 +8,31 @@ SQLite 本地持久化存储模块。
 """
 
 from collections import Counter
+from functools import wraps
 import json
 import sqlite3
+import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional, TypeVar
 
 from src.models import AIAnalysisResult, JobItem, UTC_PLUS_8
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def _db_locked(func: _F) -> _F:
+    """
+    SQLite 共享连接进程内互斥装饰器（基于可重入锁 RLock）。
+    确保多线程并发采集与 AI 消费线程同时操作同一 sqlite3.Connection 时不会出现事务交叉冲突。
+    """
+
+    @wraps(func)
+    def _wrapper(self: "JobStorage", *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return func(self, *args, **kwargs)
+
+    return _wrapper  # type: ignore[return-value]
 
 
 class JobStorage:
@@ -28,10 +46,16 @@ class JobStorage:
             db_path: SQLite 数据库文件路径（支持 ":memory:" 用于单元测试）
         """
         self.db_path = db_path
+        self._lock = threading.RLock()
         if db_path != ":memory:":
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn = sqlite3.connect(db_path, timeout=15.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        # 文件型数据库开启 WAL 并发模式与忙等待超时，兼容多平台并发写与 Web 容器并发读
+        if db_path != ":memory:":
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA busy_timeout=15000;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -154,6 +178,7 @@ class JobStorage:
         if "signal_type" not in existing_columns:
             self._conn.execute("ALTER TABLE jobs ADD COLUMN signal_type TEXT DEFAULT 'job_board'")
 
+    @_db_locked
     def exists(self, platform: str, external_id: str) -> bool:
         """
         判断指定平台与项目 ID 是否已经入库处理过。
@@ -167,6 +192,7 @@ class JobStorage:
         )
         return cursor.fetchone() is not None
 
+    @_db_locked
     def save_job(
         self,
         job: JobItem,
@@ -257,6 +283,7 @@ class JobStorage:
             ).fetchone()
             return int(row["id"]) if row else 0
 
+    @_db_locked
     def get_stats(self) -> dict[str, int]:
         """按状态统计当前数据库中的历史项目数量，便于运行监控。"""
         cursor = self._conn.execute(
@@ -264,6 +291,7 @@ class JobStorage:
         )
         return {row["status"]: row["cnt"] for row in cursor.fetchall()}
 
+    @_db_locked
     def get_skill_stats(
         self,
         limit: int = 50,
@@ -371,6 +399,7 @@ class JobStorage:
         overall["by_platform"] = by_platform
         return overall
 
+    @_db_locked
     def refresh_top_skills(
         self,
         limit: int = 50,
@@ -425,6 +454,7 @@ class JobStorage:
 
         return saved_counts
 
+    @_db_locked
     def get_saved_top_skills(
         self,
         platform: Optional[str] = None,
@@ -458,6 +488,7 @@ class JobStorage:
             )
         return [dict(row) for row in cursor.fetchall()]
 
+    @_db_locked
     def get_daily_summary(
         self,
         target_date: Optional[date] = None,
@@ -604,6 +635,7 @@ class JobStorage:
         item["proposal_translation"] = item.get("proposal_zh") or ""
         return item
 
+    @_db_locked
     def list_jobs(
         self,
         page: int = 1,
@@ -713,6 +745,7 @@ class JobStorage:
             "page_size": safe_size,
         }
 
+    @_db_locked
     def get_job_by_id(self, job_id: int) -> Optional[dict[str, Any]]:
         """按主键 ID 获取单个项目完整详情及其多 Skill 重写提案历史。"""
         row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -732,6 +765,7 @@ class JobStorage:
         job_dict["variants"] = [dict(v) for v in variant_rows]
         return job_dict
 
+    @_db_locked
     def update_bid_status(
         self,
         job_id: int,
@@ -757,6 +791,7 @@ class JobStorage:
                 return None
         return self.get_job_by_id(job_id)
 
+    @_db_locked
     def save_proposal_variant(
         self,
         job_id: int,
@@ -867,6 +902,7 @@ class JobStorage:
             "win_rate": round(won_cnt / bid_sent_cnt * 100.0, 1) if bid_sent_cnt else 0.0,
         }
 
+    @_db_locked
     def get_analytics_overview(
         self,
         range_key: str = "all",
@@ -1117,6 +1153,7 @@ class JobStorage:
             "ai_usage": ai_usage,
         }
 
+    @_db_locked
     def record_ai_usage(self, usage: dict[str, Any]) -> None:
         """记录单次大模型调用的 Token 消耗与前缀缓存命中情况。"""
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -1146,6 +1183,7 @@ class JobStorage:
                 ),
             )
 
+    @_db_locked
     def get_ai_usage_summary(
         self,
         start_date: Optional[date] = None,
@@ -1220,6 +1258,7 @@ class JobStorage:
             "estimated_cost_cny": estimated_cost_cny,
         }
 
+    @_db_locked
     def close(self) -> None:
         """关闭数据库连接。"""
         self._conn.close()

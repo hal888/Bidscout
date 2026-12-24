@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from src.ai.analyzer import list_available_skills
 from src.api.deps import AppRuntime, get_runtime, verify_api_auth
 from src.api.security import is_path_within
+from src.config import atomic_write_text
 from src.api.schemas import (
     ActiveSkillUpdateRequest,
     MarkdownDocOut,
@@ -95,7 +96,7 @@ def set_active_skill(
                 count=1,
                 flags=re.MULTILINE,
             )
-            cfg_file.write_text(updated_text, encoding="utf-8")
+            atomic_write_text(cfg_file, updated_text, encoding="utf-8")
 
     return list_skills(runtime)
 
@@ -132,8 +133,7 @@ def update_profile_doc(
 ) -> MarkdownDocOut:
     """保存更新后的个人能力画像文件（config/profile.md）。"""
     profile_path = Path(runtime.config.ai.profile_path)
-    profile_path.parent.mkdir(parents=True, exist_ok=True)
-    profile_path.write_text(payload.content, encoding="utf-8")
+    atomic_write_text(profile_path, payload.content, encoding="utf-8")
     return MarkdownDocOut(name="profile.md", path=str(profile_path), content=payload.content)
 
 
@@ -159,6 +159,6 @@ def update_skill_doc(
 ) -> MarkdownDocOut:
     """在线保存修改后的指定竞标 Skill（SKILL.md）。"""
     target = _resolve_safe_skill_file(runtime.config.ai.skills_dir, skill_name)
-    target.write_text(payload.content, encoding="utf-8")
+    atomic_write_text(target, payload.content, encoding="utf-8")
     return MarkdownDocOut(name=skill_name, path=str(target), content=payload.content)
 

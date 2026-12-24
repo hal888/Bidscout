@@ -5,17 +5,19 @@ import {
   Check,
   CheckCircle2,
   Filter,
+  KeyRound,
   Loader2,
   Plus,
   Save,
   Send,
   Sliders,
   Sparkles,
+  Trash2,
   X,
   XCircle,
 } from 'lucide-react';
 import { bidscoutApi } from '../api/client';
-import type { BusinessConfig } from '../types/api';
+import type { BusinessConfig, NotifierSecretsUpdatePayload } from '../types/api';
 
 interface TagEditorProps {
   label: string;
@@ -102,10 +104,44 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ availableSkills }) =
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState<BusinessConfig | null>(null);
   const [saveMessage, setSaveMessage] = useState('');
+  const [showBotForm, setShowBotForm] = useState(false);
+  const [botMessage, setBotMessage] = useState('');
+  const [botError, setBotError] = useState('');
+  const [botForm, setBotForm] = useState({
+    feishu_webhook_url: '',
+    feishu_secret: '',
+    wecom_webhook_url: '',
+    dingtalk_webhook_url: '',
+    dingtalk_secret: '',
+    telegram_bot_token: '',
+    telegram_chat_id: '',
+  });
 
   const { data, isLoading } = useQuery({
     queryKey: ['config'],
     queryFn: bidscoutApi.getConfig,
+  });
+
+  const saveBotSecretsMutation = useMutation({
+    mutationFn: (payload: NotifierSecretsUpdatePayload) => bidscoutApi.updateNotifierSecrets(payload),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(['config'], updated);
+      setBotError('');
+      setBotMessage('机器人凭证已安全保存，当前页面已立即生效，后台采集器将在 10 秒内自动热重载！');
+      setBotForm({
+        feishu_webhook_url: '',
+        feishu_secret: '',
+        wecom_webhook_url: '',
+        dingtalk_webhook_url: '',
+        dingtalk_secret: '',
+        telegram_bot_token: '',
+        telegram_chat_id: '',
+      });
+    },
+    onError: (err) => {
+      setBotMessage('');
+      setBotError(err instanceof Error ? err.message : '保存机器人凭证失败');
+    },
   });
 
   useEffect(() => {
@@ -486,35 +522,40 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ availableSkills }) =
               key: 'feishu_enabled' as const,
               label: '飞书群机器人',
               ready: sec.has_feishu_webhook,
+              hint: sec.feishu_webhook_masked || '',
             },
             {
               key: 'wecom_enabled' as const,
               label: '企业微信机器人',
               ready: sec.has_wecom_webhook,
+              hint: sec.wecom_webhook_masked || '',
             },
             {
               key: 'dingtalk_enabled' as const,
               label: '钉钉群机器人',
               ready: sec.has_dingtalk_webhook,
+              hint: sec.dingtalk_webhook_masked || '',
             },
             {
               key: 'telegram_enabled' as const,
               label: 'Telegram Bot',
               ready: sec.has_telegram_bot,
+              hint: sec.telegram_chat_id_masked ? `Chat: ${sec.telegram_chat_id_masked}` : '',
             },
           ].map((ch) => (
             <label
               key={ch.key}
               className="rounded-xl border border-slate-200 p-3 flex items-start justify-between gap-2 cursor-pointer hover:bg-slate-50"
             >
-              <div>
+              <div className="min-w-0">
                 <div className="text-xs font-semibold text-slate-800">{ch.label}</div>
                 <div
-                  className={`text-[11px] mt-0.5 ${
+                  className={`text-[11px] mt-0.5 truncate ${
                     ch.ready ? 'text-emerald-600' : 'text-slate-400'
                   }`}
+                  title={ch.hint || undefined}
                 >
-                  {ch.ready ? '.env 密钥已就绪' : '.env 未配置密钥'}
+                  {ch.ready ? ch.hint || '凭证已就绪' : '未配置机器人凭证'}
                 </div>
               </div>
               <input
@@ -526,10 +567,219 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ availableSkills }) =
                     notifiers: { ...draft.notifiers, [ch.key]: e.target.checked },
                   })
                 }
-                className="w-4 h-4 mt-0.5 accent-indigo-600"
+                className="w-4 h-4 mt-0.5 accent-indigo-600 shrink-0"
               />
             </label>
           ))}
+        </div>
+
+        {/* 群机器人 Webhook 与密钥在线配置面板（留空保持不变，保存后自动热生效） */}
+        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-indigo-600" />
+              <span className="text-xs font-semibold text-slate-800">
+                群机器人 Webhook 与签名密钥配置
+              </span>
+              <span className="text-[11px] text-slate-500">
+                （在线保存后免重启 10 秒内自动生效，留空项保持原值不变）
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowBotForm((v) => !v)}
+              className="text-xs font-medium text-indigo-600 hover:text-indigo-700 px-2.5 py-1 rounded-lg bg-white border border-slate-200 cursor-pointer"
+            >
+              {showBotForm ? '收起配置' : '配置 / 修改机器人'}
+            </button>
+          </div>
+
+          {showBotForm && (
+            <div className="space-y-3 pt-2 border-t border-slate-200/80">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {/* 飞书 */}
+                <div className="rounded-xl bg-white border border-slate-200 p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-slate-800">飞书群机器人</span>
+                    {sec.has_feishu_webhook && (
+                      <button
+                        type="button"
+                        onClick={() => saveBotSecretsMutation.mutate({ clear_feishu: true })}
+                        className="inline-flex items-center gap-1 text-[11px] text-rose-500 hover:text-rose-600 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        清空后台配置
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={botForm.feishu_webhook_url}
+                    onChange={(e) => setBotForm({ ...botForm, feishu_webhook_url: e.target.value })}
+                    placeholder={
+                      sec.has_feishu_webhook
+                        ? `已配置 (${sec.feishu_webhook_masked})，留空保持不变`
+                        : '飞书 Webhook URL (https://open.feishu.cn/...)'
+                    }
+                    className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 focus:outline-none focus:border-indigo-400"
+                  />
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={botForm.feishu_secret}
+                    onChange={(e) => setBotForm({ ...botForm, feishu_secret: e.target.value })}
+                    placeholder={
+                      sec.has_feishu_secret
+                        ? '已配置签名密钥，留空保持不变'
+                        : '可选：飞书签名校验密钥（如未开启可留空）'
+                    }
+                    className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 focus:outline-none focus:border-indigo-400"
+                  />
+                </div>
+
+                {/* 企业微信 */}
+                <div className="rounded-xl bg-white border border-slate-200 p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-slate-800">企业微信群机器人</span>
+                    {sec.has_wecom_webhook && (
+                      <button
+                        type="button"
+                        onClick={() => saveBotSecretsMutation.mutate({ clear_wecom: true })}
+                        className="inline-flex items-center gap-1 text-[11px] text-rose-500 hover:text-rose-600 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        清空后台配置
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={botForm.wecom_webhook_url}
+                    onChange={(e) => setBotForm({ ...botForm, wecom_webhook_url: e.target.value })}
+                    placeholder={
+                      sec.has_wecom_webhook
+                        ? `已配置 (${sec.wecom_webhook_masked})，留空保持不变`
+                        : '企微 Webhook URL (https://qyapi.weixin.qq.com/...)'
+                    }
+                    className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 focus:outline-none focus:border-indigo-400"
+                  />
+                </div>
+
+                {/* 钉钉 */}
+                <div className="rounded-xl bg-white border border-slate-200 p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-slate-800">钉钉群机器人</span>
+                    {sec.has_dingtalk_webhook && (
+                      <button
+                        type="button"
+                        onClick={() => saveBotSecretsMutation.mutate({ clear_dingtalk: true })}
+                        className="inline-flex items-center gap-1 text-[11px] text-rose-500 hover:text-rose-600 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        清空后台配置
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={botForm.dingtalk_webhook_url}
+                    onChange={(e) =>
+                      setBotForm({ ...botForm, dingtalk_webhook_url: e.target.value })
+                    }
+                    placeholder={
+                      sec.has_dingtalk_webhook
+                        ? `已配置 (${sec.dingtalk_webhook_masked})，留空保持不变`
+                        : '钉钉 Webhook URL (https://oapi.dingtalk.com/...)'
+                    }
+                    className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 focus:outline-none focus:border-indigo-400"
+                  />
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={botForm.dingtalk_secret}
+                    onChange={(e) => setBotForm({ ...botForm, dingtalk_secret: e.target.value })}
+                    placeholder={
+                      sec.has_dingtalk_secret
+                        ? '已配置加签密钥，留空保持不变'
+                        : '可选：钉钉加签密钥 (SEC...)'
+                    }
+                    className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 focus:outline-none focus:border-indigo-400"
+                  />
+                </div>
+
+                {/* Telegram */}
+                <div className="rounded-xl bg-white border border-slate-200 p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-slate-800">Telegram Bot</span>
+                    {sec.has_telegram_bot && (
+                      <button
+                        type="button"
+                        onClick={() => saveBotSecretsMutation.mutate({ clear_telegram: true })}
+                        className="inline-flex items-center gap-1 text-[11px] text-rose-500 hover:text-rose-600 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        清空后台配置
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={botForm.telegram_bot_token}
+                    onChange={(e) => setBotForm({ ...botForm, telegram_bot_token: e.target.value })}
+                    placeholder={
+                      sec.has_telegram_bot
+                        ? '已配置 Bot Token，留空保持不变'
+                        : 'Telegram Bot Token (123456:ABC...)'
+                    }
+                    className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 focus:outline-none focus:border-indigo-400"
+                  />
+                  <input
+                    type="text"
+                    autoComplete="off"
+                    value={botForm.telegram_chat_id}
+                    onChange={(e) => setBotForm({ ...botForm, telegram_chat_id: e.target.value })}
+                    placeholder={
+                      sec.telegram_chat_id_masked
+                        ? `已配置 (${sec.telegram_chat_id_masked})，留空保持不变`
+                        : 'Telegram Chat ID'
+                    }
+                    className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 focus:outline-none focus:border-indigo-400"
+                  />
+                </div>
+              </div>
+
+              {botMessage && (
+                <div className="text-xs px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700">
+                  {botMessage}
+                </div>
+              )}
+              {botError && (
+                <div className="text-xs px-3 py-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-700">
+                  {botError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={saveBotSecretsMutation.isPending}
+                  onClick={() => saveBotSecretsMutation.mutate(botForm)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-60 cursor-pointer"
+                >
+                  {saveBotSecretsMutation.isPending ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Save className="w-3.5 h-3.5" />
+                  )}
+                  保存机器人凭证（免重启生效）
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         {testPushMutation.data && (
@@ -1008,9 +1258,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ availableSkills }) =
             </div>
           </div>
 
-          {/* Reddit 需求信号雷达 */}
+          {/* Reddit 需求信号雷达（明牌发单 + 垂类痛点 + 求工具/微SaaS行业池） */}
           <div
-            className={`rounded-xl border p-4 space-y-3 transition-colors ${
+            className={`md:col-span-2 rounded-xl border p-4 space-y-3 transition-colors ${
               draft.sources.reddit?.enabled
                 ? 'border-indigo-300 bg-indigo-50/20'
                 : 'border-slate-200 bg-slate-50/40'
@@ -1018,9 +1268,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ availableSkills }) =
           >
             <label className="flex items-start justify-between gap-2 cursor-pointer">
               <div>
-                <div className="text-xs font-semibold text-slate-900">Reddit 需求信号（主动拓客）</div>
+                <div className="text-xs font-semibold text-slate-900">
+                  Reddit 需求信号 + 垂类微 SaaS 灵感挖掘（主动拓客）
+                </div>
                 <div className="text-[11px] mt-0.5 text-emerald-600">
-                  Arctic Shift 零 Key API · 明牌发单 + 隐性痛点区
+                  OAuth2 / Arctic Shift（含连续 500 熔断）· 自动路由 community-outreach 破冰 Skill · 国内无代理推荐配合邮箱 IMAP + F5Bot
                 </div>
               </div>
               <input
@@ -1039,7 +1291,61 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ availableSkills }) =
               />
             </label>
 
-            <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-200/70">
+            {/* 子功能控制开关 */}
+            <div className="flex flex-wrap items-center gap-4 pt-2 border-t border-slate-200/70">
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!draft.sources.reddit?.enabled}
+                  checked={draft.sources.reddit?.enable_global_search ?? true}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      sources: {
+                        ...draft.sources,
+                        reddit: {
+                          ...draft.sources.reddit,
+                          enable_global_search: e.target.checked,
+                        },
+                      },
+                    })
+                  }
+                  className="w-3.5 h-3.5 accent-indigo-600"
+                />
+                <span className="text-[11px] font-medium text-slate-700">
+                  启用「求工具 / 微 SaaS」垂直行业池挖掘
+                </span>
+              </label>
+
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={
+                    !draft.sources.reddit?.enabled ||
+                    !(draft.sources.reddit?.enable_global_search ?? true)
+                  }
+                  checked={draft.sources.reddit?.enable_reddit_com_global_search ?? false}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      sources: {
+                        ...draft.sources,
+                        reddit: {
+                          ...draft.sources.reddit,
+                          enable_reddit_com_global_search: e.target.checked,
+                        },
+                      },
+                    })
+                  }
+                  className="w-3.5 h-3.5 accent-indigo-600"
+                />
+                <span className="text-[11px] font-medium text-slate-700">
+                  启用 reddit.com 全站检索（需代理或 OAuth2，国内直连保持关闭）
+                </span>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
               <label className="space-y-1">
                 <span className="text-[11px] text-slate-500">轮询间隔（分）</span>
                 <input
@@ -1059,9 +1365,37 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ availableSkills }) =
                   className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white disabled:opacity-50"
                 />
               </label>
-              <div className="pt-4 text-[11px] text-slate-500 truncate">
-                自动走 community-outreach 破冰 Skill
-              </div>
+
+              <label className="md:col-span-2 space-y-1">
+                <span className="text-[11px] text-slate-500">
+                  垂直行业板块池（tool_request_subreddits，英文逗号分隔，无需写 r/）
+                </span>
+                <input
+                  type="text"
+                  disabled={
+                    !draft.sources.reddit?.enabled ||
+                    !(draft.sources.reddit?.enable_global_search ?? true)
+                  }
+                  value={(draft.sources.reddit?.tool_request_subreddits || []).join(', ')}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      sources: {
+                        ...draft.sources,
+                        reddit: {
+                          ...draft.sources.reddit,
+                          tool_request_subreddits: e.target.value
+                            .split(/[,，\n]+/)
+                            .map((s) => s.trim().replace(/^r\//i, ''))
+                            .filter(Boolean),
+                        },
+                      },
+                    })
+                  }
+                  placeholder="SomebodyMakeThis, TattooArtists, photography, EtsySellers, Bookkeeping, excel"
+                  className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white disabled:opacity-50"
+                />
+              </label>
             </div>
           </div>
 

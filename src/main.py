@@ -8,12 +8,13 @@
 """
 
 import argparse
-from datetime import date
+from datetime import date, datetime, timedelta
 import signal
 import sys
 from pathlib import Path
 from typing import Optional
 
+from apscheduler.executors.pool import ThreadPoolExecutor as APSchedulerThreadPoolExecutor
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
 from loguru import logger
@@ -28,6 +29,13 @@ from src.notifiers.feishu import FeishuNotifier
 from src.notifiers.telegram import TelegramNotifier
 from src.notifiers.wecom import WeComNotifier
 from src.pipeline import RadarPipeline
+from src.scheduler_engine import (
+    ConfigHotReloader,
+    PriorityPipelineDispatcher,
+    SourceCircuitBreaker,
+    run_source_with_guard,
+    run_sources_concurrently,
+)
 from src.sources.base import BaseSource
 from src.sources.eleduck_api import EleduckApiSource
 from src.sources.email_imap import EmailImapSource
@@ -399,7 +407,7 @@ def main() -> None:
     notifiers = build_notifiers(config)
     sources = build_sources(config)
 
-    if not sources:
+    if not sources and args.once:
         logger.error("未启用任何数据源，请检查 config/config.yaml 中的 sources 配置")
         storage.close()
         return
@@ -413,48 +421,75 @@ def main() -> None:
         dry_run=args.dry_run,
     )
 
-    # 无论是否常驻，启动时均先执行一轮立即检查
-    for source, _ in sources:
-        run_source_once(source, pipeline)
-
+    # 单次运行模式：多平台并发拉取，彻底消除单一慢平台阻塞其他平台
     if args.once:
+        run_sources_concurrently(sources, pipeline)
         logger.info(f"单次运行结束，当前数据库统计: {storage.get_stats()}")
         storage.close()
         return
 
-    # 启动 APScheduler 定时调度器（防重入 max_instances=1）
-    scheduler = BlockingScheduler()
-    for source, interval_minutes in sources:
-        scheduler.add_job(
-            run_source_once,
-            trigger="interval",
-            minutes=interval_minutes,
-            args=[source, pipeline],
-            id=f"job_{source.name}",
-            max_instances=1,
-            coalesce=True,
-        )
-        logger.info(f"已注册定时任务: {source.name}（每 {interval_minutes} 分钟执行一次）")
+    # 常驻守护模式：
+    # 1. 启动独立优先级 AI 消费线程池（高时效急单 Freelancer / Upwork 自动插队秒推）；
+    # 2. APScheduler 为每个数据源分配独立执行线程，并按优先级错峰立即启动首轮采集；
+    # 3. 注册每 10 秒一次的配置热重载检测，Web 后台保存规则/开关/画像后无需手动重启容器即可生效。
+    dispatcher = PriorityPipelineDispatcher(pipeline=pipeline, max_workers=2)
+    dispatcher.start()
+    breaker = SourceCircuitBreaker(failure_threshold=3, cooldown_seconds=180.0)
 
-    # 注册每日采集总结定时任务（默认每天上午 07:00 UTC+8 总结昨日采集项目）
-    if config.daily_summary.enabled:
-        summary_hour, summary_minute = parse_daily_summary_time(config.daily_summary.time)
-        scheduler.add_job(
-            run_daily_summary,
-            trigger=CronTrigger(hour=summary_hour, minute=summary_minute, timezone=UTC_PLUS_8),
-            args=[config, storage, notifiers],
-            id="job_daily_summary",
-            max_instances=1,
-            coalesce=True,
+    scheduler = BlockingScheduler(
+        executors={
+            "default": APSchedulerThreadPoolExecutor(max_workers=max(8, len(sources) + 4)),
+        },
+        job_defaults={
+            "coalesce": True,
+            "max_instances": 1,
+            "misfire_grace_time": 60,
+        },
+    )
+
+    def _build_analyzer(cfg: AppConfig) -> Optional[AIJobAnalyzer]:
+        return (
+            AIJobAnalyzer(cfg.ai, cfg.secrets, usage_recorder=storage.record_ai_usage)
+            if cfg.ai.enabled
+            else None
         )
-        logger.info(
-            f"已注册定时任务: daily_summary（每天 {summary_hour:02d}:{summary_minute:02d} UTC+8 总结昨日采集项目）"
-        )
+
+    reloader = ConfigHotReloader(
+        config_path=args.config,
+        env_path=args.env,
+        initial_config=config,
+        scheduler=scheduler,
+        pipeline=pipeline,
+        dispatcher=dispatcher,
+        breaker=breaker,
+        storage=storage,
+        build_sources_fn=build_sources,
+        build_notifiers_fn=build_notifiers,
+        build_analyzer_fn=_build_analyzer,
+        parse_summary_time_fn=parse_daily_summary_time,
+        run_daily_summary_fn=run_daily_summary,
+    )
+    reloader.sync_scheduler_jobs(
+        cfg=config,
+        sources=sources,
+        notifiers=notifiers,
+        initial=True,
+    )
+    scheduler.add_job(
+        reloader.check_and_reload,
+        trigger="interval",
+        seconds=10,
+        id="job_config_hot_reload",
+        max_instances=1,
+        coalesce=True,
+    )
+    logger.info("已启用配置自动热重载（每 10 秒检测 config.yaml / profile.md / SKILL.md 变更，免重启生效）")
 
     def _graceful_exit(signum, frame):
-        """响应 Ctrl+C 或容器停止信号，安全关闭调度器与数据库。"""
+        """响应 Ctrl+C 或容器停止信号，安全关闭调度器、AI 消费队列与数据库。"""
         logger.info(f"收到退出信号 ({signum})，正在安全停止服务...")
         scheduler.shutdown(wait=False)
+        dispatcher.shutdown(wait=True, timeout=10.0)
         storage.close()
         sys.exit(0)
 
@@ -464,6 +499,7 @@ def main() -> None:
     try:
         scheduler.start()
     finally:
+        dispatcher.shutdown(wait=False)
         storage.close()
 
 

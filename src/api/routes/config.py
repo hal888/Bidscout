@@ -1,6 +1,8 @@
 """可视化规则与配置中心 API（支持强校验保存 config.yaml 与一键测试推送）。"""
 
+import os
 from pathlib import Path
+from urllib.parse import urlparse
 
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -10,11 +12,18 @@ from src.api.deps import AppRuntime, get_runtime, verify_api_auth
 from src.api.schemas import (
     BusinessConfigPayload,
     ConfigResponse,
+    NotifierSecretsUpdatePayload,
     NotifierTestResponse,
     NotifierTestResultItem,
     SecretsStatusOut,
 )
-from src.config import AppConfig
+from src.api.security import UnsafeUrlError, validate_public_http_url
+from src.config import (
+    AppConfig,
+    atomic_write_text,
+    load_notifier_secrets_file,
+    save_notifier_secrets_file,
+)
 from src.main import build_notifiers
 
 router = APIRouter(
@@ -24,8 +33,30 @@ router = APIRouter(
 )
 
 
+def _mask_url(raw_url: str) -> str:
+    """对 Webhook URL 做脱敏预览（仅保留协议+域名与末尾 4 位字符，绝不返回完整密钥）。"""
+    text = (raw_url or "").strip()
+    if not text:
+        return ""
+    parsed = urlparse(text)
+    tail = text[-4:] if len(text) >= 8 else "****"
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}/...{tail}"
+    return f"***{tail}"
+
+
+def _mask_short(raw_val: str) -> str:
+    """对 Chat ID 等短标识做脱敏预览。"""
+    text = (raw_val or "").strip()
+    if not text:
+        return ""
+    if len(text) <= 4:
+        return "****"
+    return f"{text[:2]}***{text[-2:]}"
+
+
 def _build_secrets_status(config: AppConfig) -> SecretsStatusOut:
-    """汇总 .env 敏感密钥的配置就绪状态（绝不返回明文密钥）。"""
+    """汇总 .env 与后台热配置的敏感密钥就绪状态及脱敏预览（绝不返回明文密钥）。"""
     s = config.secrets
     return SecretsStatusOut(
         has_llm_api_key=bool(s.llm_api_key),
@@ -35,8 +66,14 @@ def _build_secrets_status(config: AppConfig) -> SecretsStatusOut:
         has_imap_credentials=bool(s.imap_host and s.imap_user and s.imap_password),
         has_wecom_webhook=bool(s.wecom_webhook_url),
         has_dingtalk_webhook=bool(s.dingtalk_webhook_url),
+        has_dingtalk_secret=bool(s.dingtalk_secret),
         has_feishu_webhook=bool(s.feishu_webhook_url),
+        has_feishu_secret=bool(s.feishu_secret),
         has_telegram_bot=bool(s.telegram_bot_token and s.telegram_chat_id),
+        feishu_webhook_masked=_mask_url(s.feishu_webhook_url),
+        wecom_webhook_masked=_mask_url(s.wecom_webhook_url),
+        dingtalk_webhook_masked=_mask_url(s.dingtalk_webhook_url),
+        telegram_chat_id_masked=_mask_short(s.telegram_chat_id),
     )
 
 
@@ -103,13 +140,91 @@ def update_config(
         "daily_summary": validated.daily_summary.model_dump(),
     }
     cfg_file = Path(runtime.config_path)
-    cfg_file.parent.mkdir(parents=True, exist_ok=True)
-    cfg_file.write_text(
+    atomic_write_text(
+        cfg_file,
         yaml.safe_dump(yaml_payload, allow_unicode=True, sort_keys=False),
         encoding="utf-8",
     )
 
     runtime.config = validated
+    return _to_config_response(runtime)
+
+
+@router.put("/notifiers/secrets", response_model=ConfigResponse)
+def update_notifier_secrets(
+    payload: NotifierSecretsUpdatePayload,
+    runtime: AppRuntime = Depends(get_runtime),
+) -> ConfigResponse:
+    """
+    在线更新群机器人 Webhook 与签名密钥：
+    1. 对所有 Webhook URL 执行公网安全校验（防 SSRF）；
+    2. 原子持久化至 config/notifiers.secrets.yaml（权限 0600，不纳入 Git）；
+    3. 立即热更新 Web 进程内存（可马上点击“发送测试推送”），且后台采集容器 10 秒内自动热重载生效。
+    """
+    # 1. 校验用户提交的 Webhook URL 合法性与公网安全性
+    for label, raw_url in (
+        ("飞书 Webhook", payload.feishu_webhook_url),
+        ("企业微信 Webhook", payload.wecom_webhook_url),
+        ("钉钉 Webhook", payload.dingtalk_webhook_url),
+    ):
+        cleaned = (raw_url or "").strip()
+        if cleaned:
+            try:
+                validate_public_http_url(cleaned)
+            except UnsafeUrlError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"{label} 地址未通过安全校验: {exc}",
+                ) from exc
+
+    # 2. 合并现有文件覆盖项（留空保持不变，显式 clear_* 则清空）
+    overrides = load_notifier_secrets_file(runtime.config_path)
+
+    if payload.clear_feishu:
+        overrides.pop("feishu_webhook_url", None)
+        overrides.pop("feishu_secret", None)
+    if payload.clear_wecom:
+        overrides.pop("wecom_webhook_url", None)
+    if payload.clear_dingtalk:
+        overrides.pop("dingtalk_webhook_url", None)
+        overrides.pop("dingtalk_secret", None)
+    if payload.clear_telegram:
+        overrides.pop("telegram_bot_token", None)
+        overrides.pop("telegram_chat_id", None)
+
+    direct_updates = {
+        "feishu_webhook_url": payload.feishu_webhook_url,
+        "feishu_secret": payload.feishu_secret,
+        "wecom_webhook_url": payload.wecom_webhook_url,
+        "dingtalk_webhook_url": payload.dingtalk_webhook_url,
+        "dingtalk_secret": payload.dingtalk_secret,
+        "telegram_bot_token": payload.telegram_bot_token,
+        "telegram_chat_id": payload.telegram_chat_id,
+    }
+    for key, val in direct_updates.items():
+        cleaned = (val or "").strip()
+        if cleaned:
+            overrides[key] = cleaned
+
+    save_notifier_secrets_file(runtime.config_path, overrides)
+
+    # 3. 同步热更新 Web 运行时内存中的 secrets（文件覆盖优先，清空后回退 .env）
+    env_fallback_map = {
+        "wecom_webhook_url": "WECOM_WEBHOOK_URL",
+        "dingtalk_webhook_url": "DINGTALK_WEBHOOK_URL",
+        "dingtalk_secret": "DINGTALK_SECRET",
+        "feishu_webhook_url": "FEISHU_WEBHOOK_URL",
+        "feishu_secret": "FEISHU_SECRET",
+        "telegram_bot_token": "TELEGRAM_BOT_TOKEN",
+        "telegram_chat_id": "TELEGRAM_CHAT_ID",
+    }
+    updated_secrets = runtime.config.secrets.model_copy(
+        update={
+            field: overrides.get(field) or os.getenv(env_name, "").strip()
+            for field, env_name in env_fallback_map.items()
+        }
+    )
+    runtime.config = runtime.config.model_copy(update={"secrets": updated_secrets})
     return _to_config_response(runtime)
 
 
