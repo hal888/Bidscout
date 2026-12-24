@@ -297,3 +297,127 @@ textarea {
   overflow-y: auto;
 }
 
+
+/* 列表页批量导入面板样式 */
+.meta-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.link-btn {
+  border: none;
+  background: transparent;
+  color: #4f46e5;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+}
+
+.link-btn:hover {
+  text-decoration: underline;
+}
+
+.batch-panel {
+  border-top: 1px dashed #e2e8f0;
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.batch-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.batch-summary {
+  font-size: 11px;
+  font-weight: 600;
+  color: #334155;
+}
+
+.batch-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.mini-btn {
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #334155;
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.mini-btn:hover {
+  background: #e2e8f0;
+}
+
+.batch-list {
+  max-height: 210px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-right: 2px;
+}
+
+.batch-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  cursor: pointer;
+}
+
+.batch-item.is-closed {
+  opacity: 0.55;
+  background: #f1f5f9;
+}
+
+.batch-item input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: #4f46e5;
+}
+
+.batch-item-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.batch-item-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #0f172a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.batch-item-meta {
+  margin-top: 2px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: #64748b;
+}
+
+.batch-budget {
+  color: #d97706;
+  font-weight: 600;
+}
+
+.batch-closed-tag {
+  color: #94a3b8;
+  font-weight: 600;
+}

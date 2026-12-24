@@ -8,12 +8,15 @@ from urllib.parse import unquote, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from loguru import logger
 
 from src.ai.analyzer import AIJobAnalyzer
 from src.api.deps import AppRuntime, get_runtime, verify_api_auth
 from src.api.security import UnsafeUrlError, safe_fetch_public_html
 from src.api.schemas import (
+    BatchImportJobsRequest,
+    BatchImportJobsResponse,
     BidUpdateRequest,
     JobDetailOut,
     JobListResponse,
@@ -23,7 +26,10 @@ from src.api.schemas import (
     ProposalVariantOut,
     RewriteProposalRequest,
 )
+from src.filters.rule_filter import RuleFilter
+from src.main import build_notifiers
 from src.models import JobItem
+from src.pipeline import RadarPipeline
 from src.sources.freelancer_api import FreelancerApiSource
 
 router = APIRouter(
@@ -433,4 +439,245 @@ def import_manual_job(
             detail="导入保存失败",
         )
     return JobDetailOut.model_validate(detail)
+
+
+def _build_stable_external_id(platform: str, url: str, title: str, desc: str) -> str:
+    """按平台特征生成稳定的跨页去重 ID（支持 Upwork / 猿急送 / 小红书 / 通用链接）。"""
+    upwork_match = re.search(r"(~[0-9a-zA-Z]+)", url) if url else None
+    yjs_match = (
+        re.search(r"/job/(\d+)", url)
+        if url and platform == "yuanjisong"
+        else None
+    )
+    xhs_match = (
+        re.search(r"/(?:explore|discovery/item)/([0-9a-zA-Z]+)", url)
+        if url and platform == "xiaohongshu"
+        else None
+    )
+    if upwork_match:
+        return upwork_match.group(1)
+    if yjs_match:
+        return f"yjs-{yjs_match.group(1)}"
+    if xhs_match:
+        return f"xhs-{xhs_match.group(1)}"
+    seed = url or f"{platform}:{title}:{desc[:120]}"
+    return f"manual-{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:16]}"
+
+
+def _run_batch_import_pipeline(
+    runtime: AppRuntime,
+    jobs_with_budget: list[tuple[JobItem, Optional[str]]],
+    proposal_skill: Optional[str],
+    apply_l1_filter: bool,
+    notify_high_score: bool,
+) -> None:
+    """
+    后台异步执行批量导入的两阶段省 Token 管道（L1 初筛 → L2a 批量快筛 → L2b 仅高分单写提案），
+    避免列表页一次导入 10-30 条时阻塞 HTTP 请求触发 Nginx 504 超时。
+    """
+    cfg = runtime.config
+    explicit_skill = (proposal_skill or "").strip()
+    if explicit_skill:
+        ai_cfg = cfg.ai.model_copy(update={"proposal_skill": explicit_skill})
+    else:
+        ai_cfg = cfg.ai
+
+    analyzer = (
+        AIJobAnalyzer(
+            ai_cfg,
+            cfg.secrets,
+            usage_recorder=runtime.storage.record_ai_usage,
+        )
+        if cfg.secrets.llm_api_key
+        else None
+    )
+    rule_filter = RuleFilter(cfg.filters) if apply_l1_filter else None
+    notifiers = build_notifiers(cfg) if notify_high_score else []
+
+    l1_passed: list[tuple[JobItem, Optional[str]]] = []
+    for job, budget_override in jobs_with_budget:
+        try:
+            if runtime.storage.exists(job.platform, job.external_id):
+                continue
+            if rule_filter is not None:
+                passed, reason = rule_filter.check(job)
+                if not passed:
+                    runtime.storage.save_job(
+                        job,
+                        status="filtered_l1",
+                        reject_reason=reason,
+                        budget_text_override=budget_override,
+                    )
+                    continue
+            l1_passed.append((job, budget_override))
+        except Exception as exc:
+            logger.warning(f"[BatchImport] L1 预处理异常 ({job.title[:40]}): {exc}")
+
+    if not l1_passed:
+        runtime.storage.refresh_top_skills(limit=50)
+        return
+
+    if analyzer is None:
+        for job, budget_override in l1_passed:
+            runtime.storage.save_job(
+                job,
+                status="notified",
+                notified=False,
+                budget_text_override=budget_override,
+            )
+        runtime.storage.refresh_top_skills(limit=50)
+        return
+
+    # L2a 连续轻量打分（最大化命中前缀缓存），仅高分单进入 L2b 写提案
+    winners: list[tuple[JobItem, Optional[str], object]] = []
+    for job, budget_override in l1_passed:
+        try:
+            screening = analyzer.screen(job)
+            if screening is None:
+                runtime.storage.save_job(
+                    job,
+                    status="ai_failed",
+                    reject_reason="批量快筛调用失败",
+                    budget_text_override=budget_override,
+                )
+                continue
+            if screening.match_score < cfg.ai.min_push_score:
+                runtime.storage.save_job(
+                    job,
+                    status="filtered_ai",
+                    reject_reason=f"AI评分低于阈值 ({screening.match_score})",
+                    analysis=screening,
+                    budget_text_override=budget_override,
+                )
+                continue
+            winners.append((job, budget_override, screening))
+        except Exception as exc:
+            logger.warning(f"[BatchImport] L2a 快筛异常 ({job.title[:40]}): {exc}")
+
+    for job, budget_override, screening in winners:
+        try:
+            analysis = analyzer.generate_proposal(job, screening)  # type: ignore[arg-type]
+            if analysis is None:
+                runtime.storage.save_job(
+                    job,
+                    status="ai_failed",
+                    reject_reason="高分单生成提案失败",
+                    analysis=screening,  # type: ignore[arg-type]
+                    budget_text_override=budget_override,
+                )
+                continue
+
+            notified = False
+            for notifier in notifiers:
+                if notifier.send(job, analysis):
+                    notified = True
+            runtime.storage.save_job(
+                job,
+                status="notified",
+                analysis=analysis,
+                notified=notified,
+                budget_text_override=budget_override,
+            )
+        except Exception as exc:
+            logger.warning(f"[BatchImport] L2b 写提案异常 ({job.title[:40]}): {exc}")
+
+    runtime.storage.refresh_top_skills(limit=50)
+    logger.info(
+        f"[BatchImport] 后台批量处理完成：通过 L1={len(l1_passed)} 条，高分生成提案={len(winners)} 条"
+    )
+
+
+@router.post("/import-batch", response_model=BatchImportJobsResponse)
+def import_jobs_batch(
+    payload: BatchImportJobsRequest,
+    background_tasks: BackgroundTasks,
+    runtime: AppRuntime = Depends(get_runtime),
+) -> BatchImportJobsResponse:
+    """
+    Chrome 插件列表页一键批量导入接口：
+    1. 同步去重（跳过数据库已有项目与本批次内重复项）；
+    2. run_ai=False 时立即同步落库；
+    3. run_ai=True 时投递后台两阶段省 Token 管道（L1 → L2a 批量快筛 → L2b 高分写提案），
+       接口毫秒级返回避免浏览器与 Nginx 504 超时。
+    """
+    proactive_platforms = {"xiaohongshu", "reddit", "hackernews", "github_issues"}
+    accepted_pairs: list[tuple[JobItem, Optional[str]]] = []
+    seen_batch_keys: set[tuple[str, str]] = set()
+    skipped_dup = 0
+
+    for raw in payload.items:
+        clean_platform = raw.platform.strip().lower() or "manual"
+        clean_title = raw.title.strip()[:220]
+        clean_desc = (raw.description or raw.title).strip()[:3500]
+        clean_url = (raw.url or "").strip()
+        budget_text = (raw.budget_text or "").strip() or None
+        client_country = (raw.client_country or "").strip() or None
+        skills = [s.strip() for s in raw.skills if s and s.strip()][:15]
+
+        external_id = _build_stable_external_id(clean_platform, clean_url, clean_title, clean_desc)
+        dedup_key = (clean_platform, external_id)
+        if dedup_key in seen_batch_keys or runtime.storage.exists(clean_platform, external_id):
+            skipped_dup += 1
+            continue
+        seen_batch_keys.add(dedup_key)
+
+        signal_type = "implicit_pain" if clean_platform in proactive_platforms else "job_board"
+        job_model = JobItem(
+            platform=clean_platform,
+            external_id=external_id,
+            title=clean_title,
+            description=clean_desc,
+            url=clean_url or f"manual://{clean_platform}/{external_id}",
+            skills=skills,
+            bid_count=raw.bid_count,
+            client_country=client_country,
+            signal_type=signal_type,
+            published_at=datetime.now(timezone.utc),
+        )
+        accepted_pairs.append((job_model, budget_text))
+
+    if not accepted_pairs:
+        return BatchImportJobsResponse(
+            total=len(payload.items),
+            accepted=0,
+            skipped_dup=skipped_dup,
+            async_processing=False,
+            message=f"所选 {len(payload.items)} 条项目均已在库中（跳过 {skipped_dup} 条重复）。",
+        )
+
+    if not payload.run_ai or not runtime.config.secrets.llm_api_key:
+        for job, budget_override in accepted_pairs:
+            runtime.storage.save_job(
+                job,
+                status="notified",
+                notified=False,
+                budget_text_override=budget_override,
+            )
+        runtime.storage.refresh_top_skills(limit=50)
+        return BatchImportJobsResponse(
+            total=len(payload.items),
+            accepted=len(accepted_pairs),
+            skipped_dup=skipped_dup,
+            async_processing=False,
+            message=f"已直接入库 {len(accepted_pairs)} 条新项目（跳过 {skipped_dup} 条重复）。",
+        )
+
+    background_tasks.add_task(
+        _run_batch_import_pipeline,
+        runtime,
+        accepted_pairs,
+        payload.proposal_skill,
+        payload.apply_l1_filter,
+        payload.notify_high_score,
+    )
+    return BatchImportJobsResponse(
+        total=len(payload.items),
+        accepted=len(accepted_pairs),
+        skipped_dup=skipped_dup,
+        async_processing=True,
+        message=(
+            f"已接收 {len(accepted_pairs)} 条新项目（跳过 {skipped_dup} 条重复），"
+            f"正在后台执行 L1+L2 省 Token 精筛，稍后在工作台查看结果。"
+        ),
+    )
 

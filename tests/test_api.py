@@ -403,6 +403,51 @@ def test_api_analytics_historical_range_trend_and_date_drilldown(tmp_path: Path)
         )
         assert paste_resp.status_code == 200
         assert "急招全栈开发工程师" in paste_resp.json()["title"]
+
+        # 批量导入猿急送列表页卡片并验证去重
+        batch_payload = {
+            "items": [
+                {
+                    "platform": "yuanjisong",
+                    "title": "Shopify跨境电商AI自动化系统",
+                    "description": "项目制 全国远程 工时：10 天 预算 ¥8000元",
+                    "url": "https://www.yuanjisong.com/job/900101",
+                    "budget_text": "¥8000元",
+                    "bid_count": 80,
+                    "skills": ["猿急送", "远程"],
+                },
+                {
+                    "platform": "yuanjisong",
+                    "title": "小游戏开发",
+                    "description": "问答游戏开发需求 预算 ¥4000元",
+                    "url": "https://www.yuanjisong.com/job/900102",
+                    "budget_text": "¥4000元",
+                    "bid_count": 57,
+                    "skills": ["猿急送"],
+                },
+                # 本批次内重复链接应自动跳过
+                {
+                    "platform": "yuanjisong",
+                    "title": "Shopify跨境电商AI自动化系统",
+                    "description": "重复项",
+                    "url": "https://www.yuanjisong.com/job/900101",
+                    "budget_text": "¥8000元",
+                },
+            ],
+            "run_ai": False,
+        }
+        batch_resp = client.post("/api/v1/jobs/import-batch", json=batch_payload)
+        assert batch_resp.status_code == 200
+        bdata = batch_resp.json()
+        assert bdata["total"] == 3
+        assert bdata["accepted"] == 2
+        assert bdata["skipped_dup"] == 1
+
+        # 再次提交同一批应全部去重跳过
+        batch_resp2 = client.post("/api/v1/jobs/import-batch", json=batch_payload)
+        assert batch_resp2.status_code == 200
+        assert batch_resp2.json()["accepted"] == 0
+        assert batch_resp2.json()["skipped_dup"] == 3
     finally:
         storage.close()
 

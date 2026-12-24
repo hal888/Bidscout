@@ -1,30 +1,72 @@
 # BidScout Chrome 接单剪藏助手（Manifest V3）
 
-零构建步骤、开箱即用。当你在 Chrome 正常浏览 **Upwork / 猿急送 / Freelancer / 电鸭社区** 的项目详情页时，点一下插件图标即可把当前页面一键发送到本地 BidScout，自动 AI 拆解标题/预算/国家/技能、打分并生成完整英文提案与中文译文。
+零构建步骤、开箱即用。当你在 Chrome 正常浏览 **Upwork / Freelancer / Reddit / 小红书 / 猿急送 / 电鸭社区 / GitHub** 的项目详情页时，点一下插件图标即可把当前页面一键发送到本地或线上 BidScout，自动 AI 拆解标题/预算/国家/技能、打分并生成完整英文提案（或社区破冰回复）与中文译文。
 
-## 3 步安装到 Chrome
-1. 打开 Chrome 地址栏输入 `chrome://extensions/`；
-2. 打开右上角 **「开发者模式（Developer mode）」**；
-3. 点击 **「加载已解压的扩展程序（Load unpacked）」**，选择本项目的 `extension/` 文件夹即可。
+---
 
-## 使用方法（本地模式）
-1. 确保本地已启动 BidScout Web 服务（`python -m src.web`，默认 `http://127.0.0.1:8080`）；
-2. 在 Chrome 打开任意外包项目详情页，点击右上角 **BidScout 剪藏助手** 图标；
-3. 选择想用的竞标 Skill，点击 **「⚡ 一键导入并生成提案」**，完成后可直接在弹窗内 **「📋 一键复制」** 英文提案并核对中文译文，同时项目已自动入库进入接单工作台与投标跟进看板。
+## 一、3 步安装到 Chrome
 
-## 线上服务器部署与接入指南
-当你把 BidScout 部署到云服务器后，无需修改插件代码即可继续使用：
+1. 打开 Chrome 浏览器，地址栏输入并访问：`chrome://extensions/`
+2. 打开页面右上角的 **「开发者模式（Developer mode）」** 开关；
+3. 点击左上角 **「加载已解压的扩展程序（Load unpacked）」**，选择本项目的 `extension/` 文件夹即可；
+4. 建议点击 Chrome 地址栏右侧的拼图图标，将 **「BidScout 接单剪藏助手」** 固定（Pin）到工具栏，方便随时一键剪藏。
 
-1. **开启服务端 API 鉴权**：在线上服务器 `.env` 中设置强随机密钥并重启 Web 服务：
-   ```dotenv
-   BIDSCOUT_API_KEY=your-strong-random-token
+> **更新插件提示**：后续拉取最新代码修改了 `extension/` 目录文件后，请在 `chrome://extensions/` 页面点击本插件卡片右下角的 **刷新图标** 使其生效。
+
+---
+
+## 二、连接本地开发服务
+
+1. 启动本地 BidScout Web 服务（默认监听 `http://127.0.0.1:18080`）：
+   ```powershell
+   python -m src.web
    ```
-   > 后端 [src/api/app.py](../src/api/app.py) 已内置放行 `chrome-extension://` 跨域，无需额外配置 CORS。
-2. **配置 HTTPS（强烈推荐）**：通过 Nginx + Let's Encrypt 或 Cloudflare Tunnel 为 `http://127.0.0.1:8080` 提供 `https://` 域名访问，保护 API Key 与个人履历传输安全。
-3. **在插件中填入线上地址与密钥**：
-   - 点击浏览器右上角插件图标 → 点击弹窗右上角 **⚙️**；
-   - **BidScout 本地服务地址** 改为线上域名（如 `https://bidscout.your-domain.com`，末尾不加斜杠）；
-   - **API Key** 填入与服务器 `.env` 一致的 `BIDSCOUT_API_KEY`；
-   - 点击 **「保存设置」**，插件会自动重新拉取线上 Skill 列表并立即生效。
-4. **更新插件后刷新**：若之前已加载过本插件，修改 `manifest.json` 后请在 `chrome://extensions/` 点击插件卡片上的 **刷新图标** 使其生效。
+2. 点击 Chrome 工具栏上的 **BidScout 剪藏助手** 图标 → 点击右上角 **⚙️**；
+3. **服务地址** 填入 `http://127.0.0.1:18080`（本地免登模式 API Key 留空即可），点击 **「保存设置」**。
 
+---
+
+## 三、连接线上服务器（推荐生产配置）
+
+由于生产安全模式（`BIDSCOUT_ENV=production`）默认开启登录保护并关闭了浏览器扩展跨域，连接线上服务器需先完成以下两步：
+
+### 1. 在线上服务器 `.env` 中开启 API Key 与扩展跨域
+
+编辑服务器 `/opt/Bidscout/.env`，添加或确认以下两项：
+
+```env
+# 给 Chrome 剪藏插件使用的访问密钥（建议用 openssl rand -hex 24 生成）
+BIDSCOUT_API_KEY=your-strong-random-token
+
+# 允许 Chrome 扩展程序跨域请求线上 API
+BIDSCOUT_ALLOW_EXTENSION_CORS=true
+```
+
+修改 `.env` 后重建 Web 容器生效（注意 `restart` 不会重新加载 `.env`）：
+
+```bash
+cd /opt/Bidscout
+docker compose up -d --force-recreate bidscout-web
+```
+
+### 2. 在 Chrome 插件中填写线上地址与密钥
+
+1. 点击 Chrome 工具栏上的 **BidScout 剪藏助手** 图标 → 点击弹窗右上角 **⚙️**；
+2. **服务地址** 改为你的线上域名（如 `https://bid.yourdomain.com`，末尾不加 `/`）；
+3. **API Key** 填入与服务器 `.env` 一致的 `BIDSCOUT_API_KEY`；
+4. 点击 **「保存设置」**，插件会自动拉取线上 Skill 列表，拉取成功即代表已连通。
+
+---
+
+## 四、日常使用与常见问题
+
+### 日常使用
+在 Chrome 打开任意外包项目或社区需求详情页 → 点击工具栏 **BidScout 剪藏助手** → 选择想用的竞标 / 破冰 Skill → 点击 **「一键导入并生成提案」**，完成后可直接在弹窗内一键复制英文提案与核对中文译文，同时项目已自动入库进入接单工作台与投标跟进看板。
+
+### 常见报错排查
+
+| 现象 | 可能原因 | 解决方法 |
+| :--- | :--- | :--- |
+| 提示 `Failed to fetch` 或跨域被拦截 | 线上未开启扩展跨域，或服务地址填错 | 确认服务器 `.env` 已配置 `BIDSCOUT_ALLOW_EXTENSION_CORS=true` 并已 `--force-recreate` 重建 `bidscout-web` |
+| 返回 `401 未登录或登录已过期` | 插件填的 API Key 与服务器 `.env` 不一致 | 核对插件设置中的 API Key 与服务器 `BIDSCOUT_API_KEY` 完全一致 |
+| 提示 `504 Gateway Timeout` | Nginx 默认 `proxy_read_timeout` 过短 | 确认 Nginx 对 `/api/v1/jobs/import` 已设置 `proxy_read_timeout 120s` |

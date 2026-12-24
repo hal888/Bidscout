@@ -21,8 +21,8 @@
       <!-- 可折叠服务地址配置 -->
       <section id="settingsPanel" class="card hidden">
         <div class="field">
-          <label for="serverUrlInput">BidScout 本地服务地址</label>
-          <input id="serverUrlInput" type="url" placeholder="http://127.0.0.1:8080" />
+          <label for="serverUrlInput">BidScout 服务地址（本地或线上域名）</label>
+          <input id="serverUrlInput" type="url" placeholder="http://127.0.0.1:18080" />
         </div>
         <div class="field">
           <label for="apiKeyInput">API Key（可选，若设置了 BIDSCOUT_API_KEY）</label>
@@ -35,10 +35,30 @@
       <section class="card">
         <div class="meta-row">
           <span id="platformBadge" class="badge">检测中...</span>
-          <span id="charCount" class="muted">0 字</span>
+          <div class="meta-right">
+            <span id="charCount" class="muted">0 字</span>
+            <button id="switchModeBtn" class="link-btn hidden" type="button">切换单页模式</button>
+          </div>
         </div>
         <div id="pageTitle" class="page-title">正在读取当前标签页...</div>
         <div id="pageUrl" class="page-url"></div>
+
+        <!-- 列表页批量勾选面板（检测到多条项目卡片时自动展示） -->
+        <div id="batchPanel" class="batch-panel hidden">
+          <div class="batch-toolbar">
+            <span id="batchSummary" class="batch-summary">识别到 0 条项目</span>
+            <div class="batch-actions">
+              <button id="selectOpenBtn" type="button" class="mini-btn">全选在招</button>
+              <button id="filterLowBidBtn" type="button" class="mini-btn">≤50人</button>
+              <button id="clearSelectBtn" type="button" class="mini-btn">清空</button>
+            </div>
+          </div>
+          <div id="batchList" class="batch-list"></div>
+          <label class="checkbox-inline" style="margin-top: 2px;">
+            <input id="batchL1Checkbox" type="checkbox" checked />
+            <span>启用 L1 规则初筛（自动过滤排除词与内卷单）</span>
+          </label>
+        </div>
 
         <div class="row-controls">
           <div class="field grow">

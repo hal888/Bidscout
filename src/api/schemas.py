@@ -372,3 +372,36 @@ class AnalyticsOverviewResponse(BaseModel):
     top_countries: list[NameCountItem]
     ai_usage: AIUsageSummaryOut = Field(default_factory=AIUsageSummaryOut)
 
+
+class BatchImportJobItem(BaseModel):
+    """Chrome 插件列表页批量导入的单条项目卡片数据结构。"""
+
+    platform: str = Field(default="yuanjisong", min_length=1, max_length=40)
+    title: str = Field(min_length=2, max_length=240)
+    description: str = Field(default="", max_length=6000)
+    url: Optional[str] = Field(default=None, max_length=1000)
+    budget_text: Optional[str] = Field(default=None, max_length=120)
+    bid_count: Optional[int] = Field(default=None, ge=0, le=100000)
+    client_country: Optional[str] = Field(default=None, max_length=100)
+    skills: list[str] = Field(default_factory=list)
+
+
+class BatchImportJobsRequest(BaseModel):
+    """列表页一键批量导入请求体（支持去重与后台异步两阶段省 Token 精筛）。"""
+
+    items: list[BatchImportJobItem] = Field(min_length=1, max_length=50)
+    proposal_skill: Optional[str] = Field(default=None, max_length=120)
+    run_ai: bool = Field(default=True, description="是否后台执行 AI 精筛与高分单提案生成")
+    apply_l1_filter: bool = Field(default=True, description="批量导入时是否先经过 L1 黑名单与内卷人数初筛")
+    notify_high_score: bool = Field(default=False, description="高分单是否同步触发群机器人推送（默认关闭防刷屏）")
+
+
+class BatchImportJobsResponse(BaseModel):
+    """批量导入接口响应体。"""
+
+    total: int
+    accepted: int
+    skipped_dup: int
+    async_processing: bool
+    message: str
+
