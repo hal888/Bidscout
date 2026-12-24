@@ -78,11 +78,14 @@ function buildHeaders() {
 }
 
 async function loadSettings() {
-  const stored = await chrome.storage.local.get(['serverUrl', 'apiKey']);
+  const stored = await chrome.storage.local.get(['serverUrl', 'apiKey', 'notifyHighScore']);
   serverConfig.serverUrl = (stored.serverUrl || DEFAULT_SERVER_URL).replace(/\/$/, '');
   serverConfig.apiKey = (stored.apiKey || '').trim();
   $('serverUrlInput').value = serverConfig.serverUrl;
   $('apiKeyInput').value = serverConfig.apiKey;
+  // 默认开启高分同步推送，并记住用户上次的勾选偏好
+  $('notifyHighScoreCheckbox').checked =
+    stored.notifyHighScore === undefined ? true : Boolean(stored.notifyHighScore);
 }
 
 async function loadSkills() {
@@ -618,6 +621,7 @@ async function handleBatchImport() {
   const btn = $('clipBtn');
   const runAi = $('runAiCheckbox').checked;
   const applyL1 = $('batchL1Checkbox').checked;
+  const notifyHighScore = $('notifyHighScoreCheckbox').checked;
   const skill = $('skillSelect').value;
 
   btn.disabled = true;
@@ -634,7 +638,7 @@ async function handleBatchImport() {
         proposal_skill: skill || undefined,
         run_ai: runAi,
         apply_l1_filter: applyL1,
-        notify_high_score: false,
+        notify_high_score: notifyHighScore,
       }),
     });
 
@@ -669,6 +673,7 @@ async function handleClipAndImport() {
 
   const btn = $('clipBtn');
   const runAi = $('runAiCheckbox').checked;
+  const notifyHighScore = $('notifyHighScoreCheckbox').checked;
   const skill = $('skillSelect').value;
 
   btn.disabled = true;
@@ -690,6 +695,7 @@ async function handleClipAndImport() {
         proposal_skill: skill || undefined,
         run_ai: runAi,
         auto_extract: !pageContext.structured,
+        notify_high_score: notifyHighScore,
       }),
     });
 
@@ -779,6 +785,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   $('clearSelectBtn').addEventListener('click', () => {
     selectedBatchIndexes = new Set();
     renderBatchList();
+  });
+
+  $('notifyHighScoreCheckbox').addEventListener('change', async (e) => {
+    await chrome.storage.local.set({ notifyHighScore: Boolean(e.target.checked) });
   });
 
   $('clipBtn').addEventListener('click', handleClipAndImport);

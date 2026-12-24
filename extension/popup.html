@@ -67,10 +67,16 @@
               <option value="">使用服务端默认 Skill</option>
             </select>
           </div>
-          <label class="checkbox-inline">
-            <input id="runAiCheckbox" type="checkbox" checked />
-            <span>AI 打分并生成提案</span>
-          </label>
+          <div style="display: flex; flex-direction: column; gap: 4px;">
+            <label class="checkbox-inline">
+              <input id="runAiCheckbox" type="checkbox" checked />
+              <span>AI 打分并生成提案</span>
+            </label>
+            <label class="checkbox-inline">
+              <input id="notifyHighScoreCheckbox" type="checkbox" checked />
+              <span>高分同步推群机器人</span>
+            </label>
+          </div>
         </div>
 
         <button id="clipBtn" class="btn btn-primary" disabled>

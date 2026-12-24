@@ -115,6 +115,10 @@ class ManualImportJobRequest(BaseModel):
         default=False,
         description="整页粘贴模式：自动从 description 中抽取标题、预算、国家、技能与干净正文",
     )
+    notify_high_score: bool = Field(
+        default=False,
+        description="若 AI 匹配分达到推送阈值，是否同步推送至已启用的群机器人",
+    )
 
 
 class ParseUrlRequest(BaseModel):

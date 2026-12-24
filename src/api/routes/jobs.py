@@ -425,11 +425,22 @@ def import_manual_job(
     if payload.run_ai and analyzer is not None:
         analysis = analyzer.analyze(job_model)
 
+    # 若用户勾选了高分同步推送且满足分数阈值，自动触发已启用的群机器人推送
+    notified = False
+    if (
+        payload.notify_high_score
+        and analysis is not None
+        and analysis.match_score >= runtime.config.ai.min_push_score
+    ):
+        for notifier in build_notifiers(runtime.config):
+            if notifier.send(job_model, analysis):
+                notified = True
+
     job_id = runtime.storage.save_job(
         job_model,
         status="notified",
         analysis=analysis,
-        notified=False,
+        notified=notified,
         budget_text_override=budget_text,
     )
     detail = runtime.storage.get_job_by_id(job_id)
